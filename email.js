@@ -124,9 +124,27 @@ function renderOrderEmail(order) {
   const instagram = escapeHtml(order.social_handle || order.instagram || order.social || "").replace(/^@/, "");
 
   // Shipping & Address
-  const deliveryMethod = escapeHtml(order.delivery_method || order.deliveryMethod || "Canada Post Expedited");
+  const rawDeliveryMethod = order.delivery_method || order.deliveryMethod || "canada_post_expedited";
+  const deliveryLabels = {
+    canada_post_post_office: "Canada Post — Відділення (Post Office Pickup)",
+    canada_post_expedited: "Canada Post Expedited Parcel",
+    canada_post_xpresspost: "Canada Post Xpresspost",
+    canada_post_returnable: "Canada Post Tracked Expedited + Return Label",
+    white_glove_courier: "White Glove Toronto / GTA Courier",
+    showroom_pickup: "Studio Showroom Pickup (Toronto, ON)",
+    showroom_fitting: "Studio Showroom Fitting & Collection (Toronto, ON)",
+    international: "Worldwide Express (DHL / FedEx)",
+  };
+  const deliveryMethod = escapeHtml(deliveryLabels[rawDeliveryMethod] || rawDeliveryMethod);
   const address = escapeHtml(order.branch_or_address || order.address || "Не вказано");
   const city = escapeHtml(order.city || "");
+  const officeName = escapeHtml(order.canada_post_office_name || "");
+  const officeId = escapeHtml(order.canada_post_office_id || "");
+  const trackingNumber = escapeHtml(order.tracking_number || "");
+  const trackingUrl = order.tracking_url || "";
+  const shippingFee = Number(order.shipping_fee ?? order.shippingFee ?? 0) || 0;
+  const taxAmount = Number(order.tax_amount ?? order.taxAmount ?? 0) || 0;
+  const taxLabel = escapeHtml(order.tax_label || order.taxLabel || "Податок");
   const paymentMethod = escapeHtml(order.payment_method || order.paymentMethod || "Stripe");
   const status = escapeHtml(order.status || (paymentMethod === "stripe" ? "Очікує оплати Stripe" : "Підтверджено"));
   const notes = escapeHtml(order.notes || "Немає приміток");
@@ -140,7 +158,10 @@ function renderOrderEmail(order) {
 
   // Items
   const items = Array.isArray(order.items) ? order.items : [];
-  const totalAmount = order.total_amount ?? order.totalAmount ?? order.total ?? 0;
+  const totalAmount = Number(order.total_amount ?? order.totalAmount ?? order.total ?? 0) || 0;
+  const subtotalAmount = Number(
+    order.subtotal_amount ?? order.subtotalAmount ?? Math.max(0, totalAmount - shippingFee - taxAmount)
+  ) || 0;
 
   // Build items rows HTML
   const itemsHtml = items.map((item) => {
@@ -319,6 +340,44 @@ function renderOrderEmail(order) {
 
           
 
+          <!-- SHIPPING & CANADA POST SECTION -->
+          <tr>
+            <td style="padding: 0 36px 24px;">
+              <div style="font-size: 11px; font-weight: 600; letter-spacing: 0.18em; text-transform: uppercase; color: #111111; padding-bottom: 8px; border-bottom: 1px solid #eeeeee; margin-bottom: 14px;">
+                🚚 ДОСТАВКА ТА CANADA POST
+              </div>
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="font-size: 13px; line-height: 1.8;">
+                <tr>
+                  <td width="36%" style="color: #777777;">Спосіб доставки:</td>
+                  <td style="font-weight: 600; color: #111111;">${deliveryMethod}</td>
+                </tr>
+                ${officeName ? `
+                <tr>
+                  <td style="color: #777777;">Відділення Canada Post:</td>
+                  <td style="font-weight: 600; color: #111111;">${officeName}${officeId ? ` <span style="color:#888888;font-weight:400;">(${officeId})</span>` : ""}</td>
+                </tr>
+                ` : ""}
+                <tr>
+                  <td style="color: #777777;">Адреса / Пункт:</td>
+                  <td style="color: #111111;">${address}${city ? `, ${city}` : ""}</td>
+                </tr>
+                <tr>
+                  <td style="color: #777777;">Вартість доставки:</td>
+                  <td style="font-weight: 600; color: #111111;">${shippingFee > 0 ? formatCad(shippingFee) : "Безкоштовно"}</td>
+                </tr>
+                ${trackingNumber ? `
+                <tr>
+                  <td style="color: #777777;">Трекінг-номер:</td>
+                  <td>
+                    <strong style="color: #111111; letter-spacing: 0.04em;">${trackingNumber}</strong>
+                    ${trackingUrl ? ` &nbsp;<a href="${escapeHtml(trackingUrl)}" target="_blank" style="color: #111111; font-size: 11px; text-transform: uppercase; letter-spacing: 0.1em; text-decoration: underline;">Відстежити ↗</a>` : ""}
+                  </td>
+                </tr>
+                ` : ""}
+              </table>
+            </td>
+          </tr>
+
           <!-- ITEMS SECTION -->
           <tr>
             <td style="padding: 0 36px 20px;">
@@ -337,12 +396,18 @@ function renderOrderEmail(order) {
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="font-size: 13px; line-height: 2;">
                 <tr>
                   <td style="color: #777777;">Вартість виробів / оренди:</td>
-                  <td align="right" style="color: #111111;">${formatCad(totalAmount)}</td>
+                  <td align="right" style="color: #111111;">${formatCad(subtotalAmount)}</td>
                 </tr>
                 <tr>
                   <td style="color: #777777;">Доставка / Примірка:</td>
-                  <td align="right" style="color: #111111;">Включено / Безкоштовно</td>
+                  <td align="right" style="color: #111111;">${shippingFee > 0 ? formatCad(shippingFee) : "Безкоштовно"}</td>
                 </tr>
+                ${taxAmount > 0 ? `
+                <tr>
+                  <td style="color: #777777;">${taxLabel}:</td>
+                  <td align="right" style="color: #111111;">${formatCad(taxAmount)}</td>
+                </tr>
+                ` : ""}
                 <tr style="border-top: 1px solid #111111;">
                   <td style="font-size: 15px; font-weight: 700; color: #111111; padding-top: 8px;">Загальний підсумок (CAD):</td>
                   <td align="right" style="font-size: 16px; font-weight: 700; color: #111111; padding-top: 8px;">${formatCad(totalAmount)}</td>
@@ -454,7 +519,16 @@ function generateOrderText(order) {
 
   out += `ДОСТАВКА:\n`;
   out += `- Спосіб: ${order.delivery_method || order.deliveryMethod || "Canada Post"}\n`;
-  out += `- Адреса: ${address}\n\n`;
+  if (order.canada_post_office_name) {
+    out += `- Відділення Canada Post: ${order.canada_post_office_name}${order.canada_post_office_id ? ` (${order.canada_post_office_id})` : ""}\n`;
+  }
+  out += `- Адреса: ${address}\n`;
+  const shipFee = Number(order.shipping_fee ?? order.shippingFee ?? 0) || 0;
+  out += `- Вартість доставки: ${shipFee > 0 ? formatCad(shipFee) : "Безкоштовно"}\n`;
+  if (order.tracking_number) {
+    out += `- Трекінг-номер: ${order.tracking_number}${order.tracking_url ? ` (${order.tracking_url})` : ""}\n`;
+  }
+  out += `\n`;
 
   out += `ВИРОБИ:\n`;
   const items = Array.isArray(order.items) ? order.items : [];

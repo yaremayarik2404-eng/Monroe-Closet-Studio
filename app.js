@@ -14,6 +14,11 @@ const {
   calculateRentalPrice,
   datesOverlap,
 } = require("./lib/pricing");
+const {
+  findPostOffices,
+  getShippingRates,
+  createShipment,
+} = require("./lib/canadaPost");
 
 const app = express();
 const port = Number(process.env.PORT) || 3000;
@@ -250,6 +255,7 @@ async function validateAndPriceOrder(body = {}) {
     rentalEndDate,
     delivery_method,
     province,
+    postal_code,
     order_ref,
   } = body;
 
@@ -352,7 +358,15 @@ async function validateAndPriceOrder(body = {}) {
     }
   }
 
-  const shippingFee = getShippingFee(delivery_method);
+  let shippingFee = getShippingFee(delivery_method);
+  if (delivery_method === "canada_post_post_office" && postal_code) {
+    try {
+      const rateRes = await getShippingRates({ destinationPostal: postal_code, serviceCode: "DOM.EP" });
+      if (rateRes?.selectedRate?.price > 0) {
+        shippingFee = roundCurrency(rateRes.selectedRate.price);
+      }
+    } catch (_) {}
+  }
   const tax = getCanadianTax(province, subtotal + shippingFee);
   const grandTotal = roundCurrency(subtotal + shippingFee + tax.amount);
 
@@ -377,6 +391,26 @@ async function syncOrderToSupabase(orderRecord) {
     if (isMissingTableError(error)) {
       console.warn("⚠️ Таблиця `orders` не знайдена в Supabase. Виконайте supabase/schema.sql.");
       return { skipped: true, tableMissing: true };
+    }
+    const msg = String(error.message || "");
+    const isMissingColumn =
+      error.code === "PGRST204" ||
+      error.code === "42703" ||
+      /Could not find the .* column|column .* of .* does not exist/i.test(msg);
+
+    if (isMissingColumn) {
+      const fallbackRecord = { ...orderRecord };
+      delete fallbackRecord.canada_post_office_id;
+      delete fallbackRecord.canada_post_office_name;
+      delete fallbackRecord.tracking_number;
+      delete fallbackRecord.tracking_url;
+      const { error: retryErr } = await supabase
+        .from("orders")
+        .upsert([fallbackRecord], { onConflict: "order_ref" });
+      if (!retryErr) {
+        return { ok: true, usedFallbackColumns: true };
+      }
+      throw retryErr;
     }
     throw error;
   }
@@ -662,6 +696,35 @@ app.post("/api/check-availability", async (req, res) => {
 });
 
 // =============================================================================
+// CANADA POST API (Post Office Locator & Shipping Rates)
+// =============================================================================
+app.get("/api/canada-post/post-offices", async (req, res) => {
+  try {
+    const city = req.query.city || "";
+    const postalCode = req.query.postalCode || "";
+    const max = Number(req.query.max) || 12;
+    const result = await findPostOffices({ city, postalCode, max });
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return res.status(400).json({ ok: false, error: err.message || "Could not find post offices." });
+  }
+});
+
+app.post("/api/canada-post/rates", async (req, res) => {
+  try {
+    const { postalCode, weightKg, serviceCode } = req.body || {};
+    const result = await getShippingRates({
+      destinationPostal: postalCode,
+      weightKg,
+      serviceCode,
+    });
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return res.status(400).json({ ok: false, error: err.message || "Could not calculate shipping rates." });
+  }
+});
+
+// =============================================================================
 // ORDERS API (Server-side validation + Supabase persistence + Stock decrement)
 // =============================================================================
 app.post("/api/orders", async (req, res) => {
@@ -674,6 +737,7 @@ app.post("/api/orders", async (req, res) => {
       rentalEndDate: body.rental_details?.endDate,
       delivery_method: body.delivery_method,
       province: body.province,
+      postal_code: body.postal_code,
       order_ref: body.order_ref,
     });
 
@@ -683,9 +747,32 @@ app.post("/api/orders", async (req, res) => {
 
     const paymentMethod = String(body.payment_method || "stripe").trim();
     const isCod = paymentMethod === "cash_on_delivery" || paymentMethod === "cod";
+    const orderRef = String(body.order_ref || `MCS-CA-${Date.now()}`).slice(0, 64);
+
+    const isCanadaPost = String(body.delivery_method || "").startsWith("canada_post_");
+    const serviceCode = body.delivery_method === "canada_post_xpresspost" || body.delivery_method === "canada_post_returnable"
+      ? "DOM.XP"
+      : "DOM.EP";
+    const shipment = isCanadaPost
+      ? createShipment({
+          orderRef,
+          officeId: body.canada_post_office_id || null,
+          serviceCode,
+        })
+      : null;
+
+    const officeName = body.canada_post_office_name ? String(body.canada_post_office_name).slice(0, 160) : null;
+    const rawAddress = body.branch_or_address ? String(body.branch_or_address).slice(0, 300) : "";
+    const resolvedBranchOrAddress = officeName && !rawAddress.includes(officeName)
+      ? `${officeName}${rawAddress ? ` (${rawAddress})` : ""}`.slice(0, 300)
+      : (rawAddress || null);
+
+    const rawNotes = body.notes ? String(body.notes) : "";
+    const trackingNote = shipment ? `[Canada Post Tracking: ${shipment.trackingNumber}]` : "";
+    const resolvedNotes = [rawNotes, trackingNote].filter(Boolean).join(" | ").slice(0, 1000) || null;
 
     const orderRecord = {
-      order_ref: String(body.order_ref || `MCS-CA-${Date.now()}`).slice(0, 64),
+      order_ref: orderRef,
       customer_name: body.customer_name ? String(body.customer_name).slice(0, 120) : null,
       phone: body.phone ? String(body.phone).slice(0, 30) : null,
       email: body.email ? String(body.email).slice(0, 160) : null,
@@ -696,9 +783,13 @@ app.post("/api/orders", async (req, res) => {
       tax_label: pricingResult.tax.label,
       province: pricingResult.tax.province,
       city: body.city ? String(body.city).slice(0, 100) : null,
-      branch_or_address: body.branch_or_address ? String(body.branch_or_address).slice(0, 300) : null,
+      branch_or_address: resolvedBranchOrAddress,
+      canada_post_office_id: body.canada_post_office_id ? String(body.canada_post_office_id).slice(0, 64) : null,
+      canada_post_office_name: officeName,
+      tracking_number: shipment ? shipment.trackingNumber : null,
+      tracking_url: shipment ? shipment.trackingUrl : null,
       payment_method: paymentMethod,
-      notes: body.notes ? String(body.notes).slice(0, 1000) : null,
+      notes: resolvedNotes,
       items: pricingResult.verifiedItems,
       subtotal_amount: pricingResult.subtotal,
       total_amount: pricingResult.grandTotal,
@@ -749,6 +840,7 @@ app.post("/api/create-checkout-session", async (req, res) => {
       rentalEndDate,
       delivery_method,
       province,
+      postal_code,
       metadata = {},
     } = req.body || {};
 
@@ -759,6 +851,7 @@ app.post("/api/create-checkout-session", async (req, res) => {
       rentalEndDate,
       delivery_method,
       province,
+      postal_code,
       order_ref,
     });
 

@@ -123,9 +123,15 @@
     return isNaN(date.getTime()) ? null : date;
   }
 
+  let selectedCanadaPostOffice = null;
+  let dynamicCanadaPostFee = null;
+
   function getShippingFee(method) {
     if (method === "white_glove_courier") return 25;
     if (method === "canada_post_xpresspost" || method === "canada_post_returnable") return 35;
+    if (method === "canada_post_post_office") {
+      return typeof dynamicCanadaPostFee === "number" ? dynamicCanadaPostFee : 18.5;
+    }
     return 0;
   }
 
@@ -382,6 +388,17 @@
     }
 
     const method = deliverySelect.value;
+    const cpBox = ensureCanadaPostWidget();
+    if (cpBox) {
+      if (method === "canada_post_post_office") {
+        cpBox.style.display = "block";
+        if (typeof cpBox.loadCanadaPostOptions === "function" && !selectedCanadaPostOffice) {
+          cpBox.loadCanadaPostOptions();
+        }
+      } else {
+        cpBox.style.display = "none";
+      }
+    }
 
     if (method === "showroom_pickup" || method === "showroom_fitting") {
       if (addressLabel) addressLabel.innerHTML = "Studio Fitting & Collection Location";
@@ -467,6 +484,157 @@
     deliverySelect.addEventListener("change", updateShippingUI);
   }
 
+  function ensureCanadaPostWidget() {
+    if (!deliverySelect) return null;
+    let box = document.getElementById("canada-post-branch-box");
+    if (box) return box;
+
+    box = document.createElement("div");
+    box.id = "canada-post-branch-box";
+    box.className = "checkout-field canada-post-box";
+    box.style.display = "none";
+    box.innerHTML = `
+      <div class="canada-post-header">
+        <div class="canada-post-title-wrap">
+          <span class="canada-post-badge">Canada Post</span>
+          <label for="canada-post-office-select" class="canada-post-label">Post Office Branch <span class="req">*</span></label>
+        </div>
+        <button type="button" id="canada-post-find-btn" class="canada-post-find-btn">Find Branches</button>
+      </div>
+      <select id="canada-post-office-select" name="canada_post_office_id" class="canada-post-select">
+        <option value="">Enter your city and click "Find Branches"…</option>
+      </select>
+      <div id="canada-post-rate-info" class="canada-post-rate-info">
+        <span>Real Canada Post branches &amp; shipping cost will load for your city.</span>
+      </div>
+    `;
+
+    const parentField = deliverySelect.closest(".checkout-field") || deliverySelect.parentElement;
+    if (parentField && parentField.parentNode) {
+      parentField.parentNode.insertBefore(box, parentField.nextSibling);
+    }
+
+    const findBtn = document.getElementById("canada-post-find-btn");
+    const officeSelect = document.getElementById("canada-post-office-select");
+    const rateInfoEl = document.getElementById("canada-post-rate-info");
+
+    async function updateRateForPostal(postalToRate) {
+      const cleanPostal = postalToRate && /^[A-Za-z]\d[A-Za-z]\s?\d[A-Za-z]\d$/.test(postalToRate.trim())
+        ? postalToRate.trim()
+        : "M5V 2Z3";
+      try {
+        const rateRes = await fetch("/api/canada-post/rates", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ postalCode: cleanPostal, serviceCode: "DOM.EP" }),
+        });
+        const rateData = await rateRes.json();
+        if (rateData.ok && rateData.selectedRate) {
+          dynamicCanadaPostFee = Number(rateData.selectedRate.price) || 18.5;
+          if (rateInfoEl) {
+            rateInfoEl.innerHTML = `
+              <span>${rateData.selectedRate.serviceName} (${rateData.selectedRate.transitDays || "2–5 business days"})</span>
+              <span class="canada-post-rate-price">CA$${dynamicCanadaPostFee.toFixed(2)}</span>
+            `;
+          }
+          if (deliveryCostEl) {
+            deliveryCostEl.textContent = `CA$${dynamicCanadaPostFee.toFixed(2)} (Canada Post Post Office Pickup)`;
+          }
+          recalculateTotals();
+        }
+      } catch (_) {}
+    }
+
+    async function loadCanadaPostOptions() {
+      const rawCity = (cityInput && cityInput.value.trim()) || "";
+      const rawPostal = (postalInput && postalInput.value.trim()) || "";
+      const searchCity = rawCity || (!rawPostal ? "Toronto" : "");
+      if (findBtn) findBtn.textContent = "Searching…";
+      try {
+        const params = new URLSearchParams();
+        if (searchCity) params.set("city", searchCity);
+        if (rawPostal) params.set("postalCode", rawPostal);
+
+        const offRes = await fetch(`/api/canada-post/post-offices?${params.toString()}`);
+        const offData = await offRes.json();
+
+        if (offData.ok && Array.isArray(offData.offices) && officeSelect) {
+          officeSelect.innerHTML = offData.offices
+            .map(
+              (o) =>
+                `<option value="${escapeHtml(o.officeId)}" data-name="${escapeHtml(o.name)}" data-address="${escapeHtml(o.address)}" data-city="${escapeHtml(o.city)}" data-province="${escapeHtml(o.province || "")}" data-postal="${escapeHtml(o.postalCode || "")}">${escapeHtml(o.name)} — ${escapeHtml(o.address)}, ${escapeHtml(o.city)}${o.postalCode ? ` (${escapeHtml(o.postalCode)})` : ""} · ${o.distanceKm} km</option>`
+            )
+            .join("");
+
+          const first = offData.offices[0];
+          if (first) {
+            selectedCanadaPostOffice = {
+              id: first.officeId,
+              name: `${first.name} — ${first.address}, ${first.city}`,
+            };
+            if (addressInput) addressInput.value = `${first.name}, ${first.address}`;
+            if (cityInput && first.city && !rawCity) cityInput.value = first.city;
+            if (postalInput && first.postalCode) postalInput.value = first.postalCode;
+            if (provinceSelect && first.province && provinceSelect.querySelector(`option[value="${first.province}"]`)) {
+              provinceSelect.value = first.province;
+            }
+            await updateRateForPostal(first.postalCode || rawPostal);
+          }
+        } else if (rateInfoEl) {
+          rateInfoEl.textContent = offData.error || "No Canada Post branches found for that city.";
+        }
+      } catch (err) {
+        if (rateInfoEl) rateInfoEl.textContent = "Could not load Canada Post branches. Please check your city or postal code.";
+      } finally {
+        if (findBtn) findBtn.textContent = "Find Branches";
+      }
+    }
+
+    if (findBtn) {
+      findBtn.addEventListener("click", loadCanadaPostOptions);
+    }
+    if (officeSelect) {
+      officeSelect.addEventListener("change", async () => {
+        const opt = officeSelect.options[officeSelect.selectedIndex];
+        if (opt && opt.value) {
+          const bName = opt.getAttribute("data-name") || "";
+          const bAddr = opt.getAttribute("data-address") || "";
+          const bCity = opt.getAttribute("data-city") || "";
+          const bProv = opt.getAttribute("data-province") || "";
+          const bPostal = opt.getAttribute("data-postal") || "";
+
+          selectedCanadaPostOffice = {
+            id: opt.value,
+            name: `${bName} — ${bAddr}, ${bCity}`,
+          };
+          if (addressInput) addressInput.value = `${bName}, ${bAddr}`;
+          if (cityInput && bCity) cityInput.value = bCity;
+          if (postalInput && bPostal) postalInput.value = bPostal;
+          if (provinceSelect && bProv && provinceSelect.querySelector(`option[value="${bProv}"]`)) {
+            provinceSelect.value = bProv;
+          }
+          await updateRateForPostal(bPostal);
+        }
+      });
+    }
+
+    if (cityInput) {
+      let cityDebounce = null;
+      cityInput.addEventListener("input", () => {
+        if (!deliverySelect || deliverySelect.value !== "canada_post_post_office") return;
+        clearTimeout(cityDebounce);
+        const val = cityInput.value.trim();
+        if (val.length < 3) return;
+        cityDebounce = setTimeout(() => {
+          loadCanadaPostOptions();
+        }, 650);
+      });
+    }
+
+    box.loadCanadaPostOptions = loadCanadaPostOptions;
+    return box;
+  }
+
   function setupDeliveryOptionsForMode() {
     if (!deliverySelect) return;
     if (isRentalMode) {
@@ -474,10 +642,12 @@
         <option value="showroom_fitting" selected>Studio Showroom Fitting & Collection (Toronto, ON — Complimentary)</option>
         <option value="white_glove_courier">White Glove Toronto / GTA Courier (+ CA$25.00)</option>
         <option value="canada_post_returnable">Canada Post Tracked Expedited with Prepaid Return Label (+ CA$35.00)</option>
+        <option value="canada_post_post_office">Canada Post — Deliver to Post Office (Select Branch)</option>
       `;
     } else {
       deliverySelect.innerHTML = `
         <option value="canada_post_expedited" selected>Canada Post Expedited Parcel (3–5 business days)</option>
+        <option value="canada_post_post_office">Canada Post — Deliver to Post Office (Select Branch)</option>
         <option value="canada_post_xpresspost">Canada Post Xpresspost (1–2 business days — + CA$35.00)</option>
         <option value="showroom_pickup">Studio Showroom Pickup (Toronto, ON — By Appointment)</option>
         <option value="international">Worldwide Express (DHL / FedEx International)</option>
@@ -892,7 +1062,7 @@
   }
 
   function showSuccessScreen(confirmedLabel, options = {}) {
-    const { isRental = false, isCod = false } = options;
+    const { isRental = false, isCod = false, order = null } = options;
 
     layoutEl.style.display = "none";
     emptyEl.style.display = "none";
@@ -921,6 +1091,49 @@
       if (successText) {
         successText.textContent = "Your archival order has been confirmed for Cash on Delivery. Our studio concierge will contact you shortly to confirm delivery timing and cash payment details.";
       }
+    }
+
+    const summaryEl = document.getElementById("checkout-success-summary");
+    if (summaryEl && order) {
+      const shippingFeeVal = Number(order.shipping_fee ?? 0);
+      const shippingText = shippingFeeVal > 0 ? fmt(shippingFeeVal) : "Complimentary";
+      const branchName = order.canada_post_office_name || "";
+      const trackingNum = order.tracking_number || "";
+      const trackingUrl = order.tracking_url || "";
+      const totalVal = Number(order.total_amount ?? 0);
+
+      const rows = [
+        `<div class="checkout-success-row"><span class="checkout-success-row-label">Order Number</span><span class="checkout-success-row-value">${escapeHtml(order.order_ref || confirmedLabel)}</span></div>`,
+        `<div class="checkout-success-row"><span class="checkout-success-row-label">Shipping Fee</span><span class="checkout-success-row-value">${escapeHtml(shippingText)}</span></div>`,
+      ];
+
+      if (branchName) {
+        rows.push(
+          `<div class="checkout-success-row"><span class="checkout-success-row-label">Canada Post Branch</span><span class="checkout-success-row-value">${escapeHtml(branchName)}</span></div>`
+        );
+      } else if (order.branch_or_address) {
+        rows.push(
+          `<div class="checkout-success-row"><span class="checkout-success-row-label">Delivery Address</span><span class="checkout-success-row-value">${escapeHtml(order.branch_or_address)}</span></div>`
+        );
+      }
+
+      if (trackingNum) {
+        const trackLinkHtml = trackingUrl
+          ? `<br><a href="${escapeHtml(trackingUrl)}" target="_blank" rel="noopener" class="checkout-tracking-link">Track on Canada Post ↗</a>`
+          : "";
+        rows.push(
+          `<div class="checkout-success-row"><span class="checkout-success-row-label">Tracking Number</span><span class="checkout-success-row-value">${escapeHtml(trackingNum)}${trackLinkHtml}</span></div>`
+        );
+      }
+
+      if (totalVal > 0) {
+        rows.push(
+          `<div class="checkout-success-row" style="border-top:1px solid #e6e2da;margin-top:6px;padding-top:10px;font-weight:600;"><span class="checkout-success-row-label" style="color:#111;">Total (CAD)</span><span class="checkout-success-row-value">${fmt(totalVal)}</span></div>`
+        );
+      }
+
+      summaryEl.innerHTML = `<div class="checkout-success-summary-title">Dispatch & Shipping Details</div>${rows.join("")}`;
+      summaryEl.style.display = "block";
     }
 
     successEl.style.display = "block";
@@ -971,6 +1184,7 @@
         rentalEndDate: orderPayload.rental_details?.endDate || "",
         delivery_method: orderPayload.delivery_method || "",
         province: orderPayload.province || "ON",
+        postal_code: orderPayload.postal_code || "",
         customer_email: orderPayload.email,
         order_ref: orderRef,
         currency: "cad",
@@ -1108,7 +1322,10 @@
       tax_label: tax.label,
       province: tax.province,
       city: city || null,
+      postal_code: postalCode || null,
       branch_or_address: fullShippingAddress || null,
+      canada_post_office_id: selectedCanadaPostOffice ? selectedCanadaPostOffice.id : null,
+      canada_post_office_name: selectedCanadaPostOffice ? selectedCanadaPostOffice.name : null,
       payment_method: paymentMethod,
       notes: combinedNotes || null,
       items: itemsForOrder,
@@ -1149,7 +1366,7 @@
       if (useStripe && !cod) {
         try {
           const checkoutUrl = await createStripeSession(orderPayload, orderRef);
-          savePendingOrder({ ref: orderRef, payload: orderPayload });
+          savePendingOrder({ ref: orderRef, payload: verifiedOrder });
           if (!isRentalMode) {
             await clearCart();
           }
@@ -1160,7 +1377,7 @@
           showFormAlert(
             `Stripe Checkout could not be opened (${stripeErr.message}). Your order details (${orderRef}) have been preserved — our studio concierge will contact you via email (${email}) or phone (${phone}) to arrange secure payment.`
           );
-          savePendingOrder({ ref: orderRef, payload: orderPayload });
+          savePendingOrder({ ref: orderRef, payload: verifiedOrder });
           return;
         }
       }
@@ -1175,7 +1392,7 @@
           : window.location.pathname;
         window.history.replaceState({}, document.title, cleanUrl);
       }
-      showSuccessScreen(`#${orderRef}`, { isRental: isRentalMode, isCod: cod });
+      showSuccessScreen(`#${orderRef}`, { isRental: isRentalMode, isCod: cod, order: verifiedOrder });
     } catch (err) {
       console.error("Submission error:", err);
       savePendingOrder({ ref: orderRef, payload: orderPayload });
@@ -1209,7 +1426,8 @@
       }
       showSuccessScreen(ref ? `#${ref}` : "CONFIRMED", {
         isRental: isRentalMode || Boolean(ref && ref.includes("RENT")),
-        isCod: false
+        isCod: false,
+        order: saved && saved.payload ? saved.payload : null,
       });
       return true;
     }

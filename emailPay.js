@@ -21,6 +21,10 @@ function renderPaidEmailHtml(order = {}) {
   const customerName = escapeHtml(order.customer_name || order.name || "Клієнт");
   const email = escapeHtml(order.email || "Не вказано");
   const total = formatCad(order.total_amount ?? order.totalAmount ?? 0);
+  const shippingFee = Number(order.shipping_fee ?? order.shippingFee ?? 0) || 0;
+  const officeName = escapeHtml(order.canada_post_office_name || "");
+  const trackingNumber = escapeHtml(order.tracking_number || "");
+  const trackingUrl = order.tracking_url || "";
   const items = Array.isArray(order.items) ? order.items : [];
 
   const itemsRows = items
@@ -50,7 +54,12 @@ function renderPaidEmailHtml(order = {}) {
       Оплату проведено — Замовлення #${orderRef}
     </h2>
     <p style="margin:0 0 6px;color:#cccccc;"><strong>Клієнт:</strong> ${customerName}</p>
-    <p style="margin:0 0 18px;color:#cccccc;"><strong>Email:</strong> ${email}</p>
+    <p style="margin:0 0 12px;color:#cccccc;"><strong>Email:</strong> ${email}</p>
+    <div style="margin:0 0 18px;padding:12px 14px;background:#1f1f1f;border:1px solid #2e2e2e;font-size:13px;line-height:1.7;color:#dddddd;">
+      <div><strong>Доставка:</strong> ${shippingFee > 0 ? formatCad(shippingFee) : "Безкоштовно"}</div>
+      ${officeName ? `<div><strong>Відділення Canada Post:</strong> ${officeName}</div>` : ""}
+      ${trackingNumber ? `<div><strong>Трекінг-номер:</strong> ${trackingNumber}${trackingUrl ? ` — <a href="${escapeHtml(trackingUrl)}" target="_blank" style="color:#d4af37;">Відстежити ↗</a>` : ""}</div>` : ""}
+    </div>
     <table width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:18px;">
       ${itemsRows || `<tr><td style="color:#aaa;">Деталі позицій дивіться у замовленні #${orderRef}</td></tr>`}
     </table>
@@ -66,7 +75,16 @@ function renderPaidEmailText(order = {}) {
   const orderRef = order.order_ref || order.ref || "MCS-CA";
   const customerName = order.customer_name || order.name || "Клієнт";
   const total = formatCad(order.total_amount ?? order.totalAmount ?? 0);
-  return `ОПЛАТУ ПІДТВЕРДЖЕНО (PAY)\nЗамовлення: #${orderRef}\nКлієнт: ${customerName}\nСума: ${total}\n`;
+  const shippingFee = Number(order.shipping_fee ?? order.shippingFee ?? 0) || 0;
+  let out = `ОПЛАТУ ПІДТВЕРДЖЕНО (PAY)\nЗамовлення: #${orderRef}\nКлієнт: ${customerName}\nДоставка: ${shippingFee > 0 ? formatCad(shippingFee) : "Безкоштовно"}\n`;
+  if (order.canada_post_office_name) {
+    out += `Відділення Canada Post: ${order.canada_post_office_name}\n`;
+  }
+  if (order.tracking_number) {
+    out += `Трекінг-номер: ${order.tracking_number}\n`;
+  }
+  out += `Сума: ${total}\n`;
+  return out;
 }
 
 module.exports = {
