@@ -1,37 +1,161 @@
 /**
- * MONROE CLOSET STUDIO — CHECKOUT & ARCHIVE RENTAL LOGIC (CANADA & STRIPE)
+ * MONROE CLOSET STUDIO — PREMIUM CHECKOUT & STRIPE ELEMENTS INTEGRATION
  * Handles:
- * 1. Standard Bag Checkout (multi-item archive purchases)
- * 2. Archive Rental Checkout (?mode=rental&productId=...) with date selection, duration calculation, and rental purpose
- * 3. Instant luxury email notifications to studio owner via Gmail SMTP (/api/send-order-email)
- * 4. Stripe Checkout Session creation OR Cash on Delivery direct confirmation + Supabase storage
+ * 1. Standard Bag Checkout + Archive Rental (?mode=rental&productId=...)
+ * 2. Split-Screen Fulfillment Selector (Delivery via Canada Post vs Local Pickup)
+ * 3. Canada Post AddressComplete Autocomplete + Live Canada Post Shipping Rates
+ * 4. Custom On-Site Stripe Integration (Express Checkout Element + Payment Element + PaymentIntents)
+ * 5. Cash on Delivery (preserved without conflicting with Stripe PaymentIntents)
+ * 6. Branded Order Confirmation & Live Order Tracking Lookup
  */
 
 (function () {
   "use strict";
 
-  const PENDING_ORDERS_KEY = "monroe_pending_orders";
-  const BACKEND_STRIPE_ENDPOINT = "/api/create-checkout-session";
-  const BACKEND_EMAIL_ENDPOINT = "/api/send-order-email";
-
   const urlParams = new URLSearchParams(window.location.search);
   const isRentalMode = urlParams.get("mode") === "rental";
   const rentalProductId = urlParams.get("productId") || urlParams.get("id");
-  
 
-  let rentalPiece = null;
-  let isSubmitting = false;
-  let currentCart = [];
+  const CANADIAN_TAX_RATES = {
+    AB: { rate: 0.05, label: "GST (5%)" },
+    BC: { rate: 0.12, label: "GST + PST (12%)" },
+    MB: { rate: 0.12, label: "GST + PST (12%)" },
+    NB: { rate: 0.15, label: "HST (15%)" },
+    NL: { rate: 0.15, label: "HST (15%)" },
+    NS: { rate: 0.15, label: "HST (15%)" },
+    NT: { rate: 0.05, label: "GST (5%)" },
+    NU: { rate: 0.05, label: "GST (5%)" },
+    ON: { rate: 0.13, label: "HST (13%)" },
+    PE: { rate: 0.15, label: "HST (15%)" },
+    QC: { rate: 0.14975, label: "GST + QST (14.975%)" },
+    SK: { rate: 0.11, label: "GST + PST (11%)" },
+    YT: { rate: 0.05, label: "GST (5%)" },
+  };
+
+  // Application State
+  const state = {
+    config: {
+      stripeConfigured: false,
+      publishableKey: null,
+      canadaPostConfigured: false,
+      addressCompleteConfigured: false,
+      showroom: {
+        name: "Monroe Studio Showroom",
+        address: "Queen St W",
+        city: "Toronto",
+        province: "ON",
+        postalCode: "M5V 2Z3",
+        instructions: "Pickup by appointment.",
+      },
+    },
+    cart: [],
+    rentalPiece: null,
+    fulfillmentMethod: "delivery", // "delivery" | "pickup"
+    paymentMethod: "stripe", // "stripe" | "cash_on_delivery"
+    useWhiteGloveCourier: false,
+    rates: [],
+    selectedRate: null,
+    ratesError: null,
+    pricing: {
+      subtotal: 0,
+      shippingFee: 0,
+      tax: { province: "ON", label: "HST (13%)", amount: 0 },
+      grandTotal: 0,
+    },
+    isSubmitting: false,
+    stripe: null,
+    elements: null,
+    paymentElement: null,
+    expressElement: null,
+    elementsAmountCents: 0,
+    attemptIdempotencyKey: null,
+    attemptSignature: null,
+  };
 
   // =========================================================================
-  // 0. HELPERS & FORMATTING
+  // 0. DOM REFERENCES
   // =========================================================================
+  const emptyEl = document.getElementById("checkout-empty");
+  const layoutEl = document.getElementById("checkout-layout");
+  const successEl = document.getElementById("checkout-success");
+  const form = document.getElementById("checkout-form");
 
+  const itemsListEl = document.getElementById("checkout-items-list");
+  const itemsCountEl = document.getElementById("checkout-items-count");
+  const subtotalEl = document.getElementById("checkout-subtotal");
+  const deliveryLabelEl = document.getElementById("checkout-delivery-label");
+  const deliveryCostEl = document.getElementById("checkout-delivery-cost");
+  const taxLabelEl = document.getElementById("checkout-tax-label");
+  const taxEl = document.getElementById("checkout-tax");
+  const totalEl = document.getElementById("checkout-total");
+
+  const firstNameInp = document.getElementById("checkout-first-name");
+  const lastNameInp = document.getElementById("checkout-last-name");
+  const emailInp = document.getElementById("checkout-email");
+  const phoneInp = document.getElementById("checkout-phone");
+  const socialInp = document.getElementById("checkout-social");
+
+  const deliveryCard = document.getElementById("fulfillment-card-delivery");
+  const pickupCard = document.getElementById("fulfillment-card-pickup");
+  const pickupDetailsEl = document.getElementById("pickup-location-details");
+  const deliveryRatePreviewEl = document.getElementById("delivery-card-rate-preview");
+
+  const shippingSection = document.getElementById("step-shipping");
+  const paymentStepIndex = document.getElementById("step-payment-index");
+  const addressInp = document.getElementById("checkout-address");
+  const unitInp = document.getElementById("checkout-unit");
+  const cityInp = document.getElementById("checkout-city");
+  const provinceSelect = document.getElementById("checkout-province");
+  const postalInp = document.getElementById("checkout-postal");
+  const suggestionsListEl = document.getElementById("address-suggestions-list");
+  const autocompleteStatusTag = document.getElementById("autocomplete-status-tag");
+  const autocompleteHelperNote = document.getElementById("autocomplete-helper-note");
+
+  const ratesListEl = document.getElementById("canada-post-rates-list");
+  const refreshRatesBtn = document.getElementById("refresh-rates-btn");
+  const rentalDeliveryBar = document.getElementById("rental-delivery-mode-bar");
+  const rentalWhiteGloveToggle = document.getElementById("rental-white-glove-toggle");
+
+  const payTabStripe = document.getElementById("pay-tab-stripe");
+  const payTabCod = document.getElementById("pay-tab-cod");
+  const stripePaymentSection = document.getElementById("stripe-payment-section");
+  const codPaymentSection = document.getElementById("cod-payment-section");
+  const expressWrapper = document.getElementById("express-checkout-wrapper");
+  const stripeConfigNotice = document.getElementById("stripe-config-notice");
+  const submitAlertEl = document.getElementById("checkout-submit-alert");
+  const submitBtn = document.getElementById("checkout-submit-btn");
+  const submitBtnText = document.getElementById("checkout-submit-btn-text");
+  const loadingLabelEl = document.getElementById("checkout-loading-label");
+
+  // Rental DOM
+  const rentalBanner = document.getElementById("checkout-rental-banner");
+  const rentalOptionsBox = document.getElementById("checkout-rental-options");
+  const rentalStartDateInp = document.getElementById("rental-start-date");
+  const rentalEndDateInp = document.getElementById("rental-end-date");
+  const rentalDurationPill = document.getElementById("rental-duration-badge");
+  const rentalBreakdownEl = document.getElementById("rental-rate-breakdown");
+  const rentalPurposeGroup = document.getElementById("field-rental-purpose-group");
+  const rentalPurposeSelect = document.getElementById("checkout-rental-purpose");
+
+  // Lookup DOM
+  const lookupToggleBtn = document.getElementById("track-lookup-toggle");
+  const lookupPanel = document.getElementById("order-lookup-panel");
+  const lookupCloseBtn = document.getElementById("order-lookup-close");
+  const lookupForm = document.getElementById("order-lookup-form");
+  const lookupResultEl = document.getElementById("order-lookup-result");
+
+  if (!emptyEl || !layoutEl || !successEl || !form || !submitBtn) {
+    return;
+  }
+
+  // =========================================================================
+  // 1. HELPERS & VALIDATION UTILITIES
+  // =========================================================================
   function fmt(amount) {
     const num = Number(amount) || 0;
     return `CA$${num.toLocaleString("en-CA", {
       minimumFractionDigits: 2,
-      maximumFractionDigits: 2
+      maximumFractionDigits: 2,
     })}`;
   }
 
@@ -53,58 +177,31 @@
     return "img/Monreo.png";
   }
 
-  function getCart() {
-    return Array.isArray(currentCart) ? currentCart : [];
-  }
-
-  async function loadCart() {
-    if (typeof window.fetchCartFromSupabase === "function") {
-      currentCart = await window.fetchCartFromSupabase();
-    } else {
-      currentCart = [];
-    }
-    syncGlobalCart(currentCart);
-    return currentCart;
-  }
-
-  async function clearCart() {
-    if (typeof window.clearCartInSupabase === "function") {
-      await window.clearCartInSupabase();
-    }
-    currentCart = [];
-    syncGlobalCart([]);
-  }
-
-  function savePendingOrder(payload) {
-    try {
-      const raw = localStorage.getItem(PENDING_ORDERS_KEY);
-      const existing = raw ? JSON.parse(raw) : [];
-      const list = Array.isArray(existing) ? existing : [];
-      list.unshift(payload);
-      localStorage.setItem(PENDING_ORDERS_KEY, JSON.stringify(list.slice(0, 30)));
-    } catch (_) {}
-  }
-
-  function getLatestPendingOrder(ref) {
-    try {
-      const raw = localStorage.getItem(PENDING_ORDERS_KEY);
-      const list = raw ? JSON.parse(raw) : [];
-      if (!Array.isArray(list)) return null;
-      if (ref) return list.find((o) => o.ref === ref) || list[0] || null;
-      return list[0] || null;
-    } catch (_) {
+  function normalizePostal(raw) {
+    if (!raw || typeof raw !== "string") return null;
+    const cleaned = raw.replace(/\s+/g, "").toUpperCase();
+    if (
+      !/^[ABCEGHJKLMNPRSTVXY]\d[ABCEGHJKLMNPRSTVWXYZ]\d[ABCEGHJKLMNPRSTVWXYZ]\d$/.test(
+        cleaned
+      )
+    ) {
       return null;
     }
+    return cleaned;
   }
 
-  function syncGlobalCart(cart) {
-    if (typeof window.studioCart !== "undefined" && Array.isArray(window.studioCart)) {
-      window.studioCart.length = 0;
-      cart.forEach((item) => window.studioCart.push(item));
-    }
-    if (typeof window.renderCartDrawer === "function") {
-      window.renderCartDrawer();
-    }
+  function formatPostal(raw) {
+    const norm = normalizePostal(raw);
+    return norm ? `${norm.slice(0, 3)} ${norm.slice(3)}` : String(raw || "").trim().toUpperCase();
+  }
+
+  function isValidEmail(val) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(val || "").trim());
+  }
+
+  function isValidPhone(val) {
+    const digits = String(val || "").replace(/\D/g, "");
+    return digits.length >= 10 && digits.length <= 15;
   }
 
   function formatDateIso(d) {
@@ -123,169 +220,166 @@
     return isNaN(date.getTime()) ? null : date;
   }
 
-  let selectedCanadaPostOffice = null;
-  let dynamicCanadaPostFee = null;
-
-  function getShippingFee(method) {
-    if (method === "white_glove_courier") return 25;
-    if (method === "canada_post_xpresspost" || method === "canada_post_returnable") return 35;
-    if (method === "canada_post_post_office") {
-      return typeof dynamicCanadaPostFee === "number" ? dynamicCanadaPostFee : 18.5;
+  function showFormAlert(message) {
+    if (!submitAlertEl) return;
+    if (!message) {
+      submitAlertEl.style.display = "none";
+      submitAlertEl.textContent = "";
+      return;
     }
-    return 0;
+    submitAlertEl.textContent = message;
+    submitAlertEl.style.display = "block";
+    submitAlertEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
-  const CANADIAN_TAX_RATES = {
-    AB: { rate: 0.05, label: "GST 5%" },
-    BC: { rate: 0.12, label: "GST+PST 12%" },
-    MB: { rate: 0.12, label: "GST+PST 12%" },
-    NB: { rate: 0.15, label: "HST 15%" },
-    NL: { rate: 0.15, label: "HST 15%" },
-    NS: { rate: 0.15, label: "HST 15%" },
-    NT: { rate: 0.05, label: "GST 5%" },
-    NU: { rate: 0.05, label: "GST 5%" },
-    ON: { rate: 0.13, label: "HST 13%" },
-    PE: { rate: 0.15, label: "HST 15%" },
-    QC: { rate: 0.14975, label: "GST+QST 14.975%" },
-    SK: { rate: 0.11, label: "GST+PST 11%" },
-    YT: { rate: 0.05, label: "GST 5%" }
-  };
-
-  function getCanadianTax(provinceCode, taxableAmount) {
-    const code = String(provinceCode || "ON").trim().toUpperCase();
-    const cfg = CANADIAN_TAX_RATES[code] || CANADIAN_TAX_RATES.ON;
-    const amount = Math.round(Math.max(0, Number(taxableAmount) || 0) * cfg.rate * 100) / 100;
-    return { province: CANADIAN_TAX_RATES[code] ? code : "ON", label: cfg.label, amount };
+  function clearErrors() {
+    showFormAlert("");
+    form
+      .querySelectorAll(".field-error")
+      .forEach((el) => el.classList.remove("field-error"));
+    form.querySelectorAll(".field-error-msg").forEach((el) => el.remove());
   }
 
-  function isStripePayment(method) {
-    return method === "stripe" || method === "card" || method === "card_stripe";
+  function showFieldError(input, msg) {
+    if (!input) return;
+    input.classList.add("field-error");
+    const span = document.createElement("span");
+    span.className = "field-error-msg";
+    span.textContent = msg;
+    const container = input.closest(".checkout-field") || input.parentElement;
+    container.appendChild(span);
   }
 
-  function isCashOnDelivery(method) {
-    return method === "cash_on_delivery" || method === "cod";
-  }
-
-  // =========================================================================
-  // 1. DOM REFERENCES
-  // =========================================================================
-
-  const emptyEl          = document.getElementById("checkout-empty");
-  const layoutEl         = document.getElementById("checkout-layout");
-  const successEl        = document.getElementById("checkout-success");
-  const itemsList        = document.getElementById("checkout-items-list");
-  const itemsCount       = document.getElementById("checkout-items-count");
-  const subtotalEl       = document.getElementById("checkout-subtotal");
-  const taxLabelEl       = document.getElementById("checkout-tax-label");
-  const taxEl            = document.getElementById("checkout-tax");
-  const totalEl          = document.getElementById("checkout-total");
-  const form             = document.getElementById("checkout-form");
-  const submitBtn        = document.getElementById("checkout-submit-btn");
-  const submitBtnText    = document.getElementById("checkout-submit-btn-text") || submitBtn?.querySelector(".btn-text");
-  const orderNumEl       = document.getElementById("checkout-order-number");
-  const deliverySelect   = document.getElementById("checkout-delivery");
-  const paymentSelect    = document.getElementById("checkout-payment");
-  const addressInput     = document.getElementById("checkout-address");
-  const addressLabel     = document.getElementById("checkout-address-label");
-  const cityInput        = document.getElementById("checkout-city");
-  const provinceSelect   = document.getElementById("checkout-province");
-  const postalInput      = document.getElementById("checkout-postal");
-  const postalLabel      = document.getElementById("checkout-postal-label");
-  const deliveryCostEl   = document.getElementById("checkout-delivery-cost");
-
-  // Rental specific elements
-  const rentalBanner        = document.getElementById("checkout-rental-banner");
-  const rentalOptionsBox    = document.getElementById("checkout-rental-options");
-  const rentalStartDateInp  = document.getElementById("rental-start-date");
-  const rentalEndDateInp    = document.getElementById("rental-end-date");
-  const rentalDurationPill  = document.getElementById("rental-duration-badge");
-  const rentalBreakdownEl   = document.getElementById("rental-rate-breakdown");
-  const rentalPurposeGroup  = document.getElementById("field-rental-purpose-group");
-  const rentalPurposeSelect = document.getElementById("checkout-rental-purpose");
-
-  // Header and texts
-  const pageKicker       = document.getElementById("checkout-kicker");
-  const pageTitle        = document.getElementById("checkout-title");
-  const crumbParent      = document.getElementById("checkout-crumb-parent");
-  const crumbActive      = document.getElementById("checkout-crumb-active");
-  const sectionTitle     = document.getElementById("checkout-section-title");
-  const formTitle        = document.getElementById("checkout-form-title");
-  const formSubtitle     = document.getElementById("checkout-form-subtitle");
-  const notesLabel       = document.getElementById("checkout-notes-label");
-  const disclaimerEl     = document.getElementById("checkout-disclaimer");
-
-  if (!emptyEl || !layoutEl || !successEl || !form || !submitBtn) {
-    return;
+  function setLoadingState(loading, label = "Processing…") {
+    state.isSubmitting = loading;
+    const btnText = submitBtn.querySelector(".btn-text");
+    const btnLoad = submitBtn.querySelector(".btn-loading");
+    if (btnText) btnText.style.display = loading ? "none" : "inline";
+    if (btnLoad) btnLoad.style.display = loading ? "inline-flex" : "none";
+    if (loadingLabelEl && label) loadingLabelEl.textContent = label;
+    submitBtn.disabled = loading;
   }
 
   // =========================================================================
-  // 2. PAYMENT METHOD UI SYNC (STRIPE vs CASH ON DELIVERY)
+  // 2. CART & RENTAL DATA ACCESS
   // =========================================================================
+  async function loadCart() {
+    if (typeof window.fetchCartFromSupabase === "function") {
+      state.cart = await window.fetchCartFromSupabase();
+    } else {
+      state.cart = [];
+    }
+    syncGlobalCart(state.cart);
+    return state.cart;
+  }
 
-  function updatePaymentUI() {
-    const method = paymentSelect ? paymentSelect.value : "stripe";
-    const cod = isCashOnDelivery(method);
+  async function clearCart() {
+    if (typeof window.clearCartInSupabase === "function") {
+      await window.clearCartInSupabase();
+    }
+    state.cart = [];
+    syncGlobalCart([]);
+  }
 
-    if (submitBtnText) {
-      if (isRentalMode) {
-        submitBtnText.textContent = cod
-          ? "Confirm Rental (Cash on Delivery)"
-          : "Confirm Rental Reservation";
-      } else {
-        submitBtnText.textContent = cod
-          ? "Place Order (Cash on Delivery)"
-          : "Proceed to Checkout";
+  function syncGlobalCart(cart) {
+    if (typeof window.studioCart !== "undefined" && Array.isArray(window.studioCart)) {
+      window.studioCart.length = 0;
+      cart.forEach((item) => window.studioCart.push(item));
+    }
+    if (typeof window.renderCartDrawer === "function") {
+      window.renderCartDrawer();
+    }
+  }
+
+  async function resolveRentalProduct(id) {
+    if (!id) return null;
+    if (typeof window.getProductById === "function") {
+      const p = window.getProductById(id);
+      if (p) return p;
+    }
+    if (typeof window.fetchProductsFromSupabase === "function") {
+      try {
+        const live = await window.fetchProductsFromSupabase();
+        if (Array.isArray(live)) {
+          const found = live.find((it) => String(it.id) === String(id));
+          if (found) return found;
+        }
+      } catch (_) {}
+    }
+    if (typeof window.getStudioProducts === "function") {
+      const prods = window.getStudioProducts();
+      if (Array.isArray(prods)) {
+        const found = prods.find((it) => String(it.id) === String(id));
+        if (found) return found;
       }
     }
+    return null;
+  }
 
-    if (formSubtitle) {
-      if (isRentalMode) {
-        formSubtitle.textContent = cod
-          ? "Reserve this archival piece now and pay upon delivery or showroom fitting."
-          : "Reserve this archival piece for private fitting, production, or direct delivery.";
-      } else {
-        formSubtitle.textContent = cod
-          ? "Confirm your order now and pay in cash upon delivery or showroom pickup."
-          : "Complete your order with secure Stripe checkout or concierge private arrangement.";
-      }
+  function getRentalDurationDays() {
+    if (!rentalStartDateInp || !rentalEndDateInp) return 3;
+    const d1 = parseLocalDate(rentalStartDateInp.value);
+    const d2 = parseLocalDate(rentalEndDateInp.value);
+    if (!d1 || !d2) return 3;
+    const diffDays = Math.round((d2.getTime() - d1.getTime()) / 86400000);
+    return Math.max(1, diffDays);
+  }
+
+  function getRentalPricing(piece) {
+    if (!piece) {
+      return {
+        total: 0,
+        basePrice: 0,
+        extraDays: 0,
+        extraCost: 0,
+        dailyExtraRate: 25,
+        days: 3,
+      };
     }
-  }
+    const days = getRentalDurationDays();
+    const basePrice = piece.rentalPrice
+      ? Number(piece.rentalPrice)
+      : Math.max(120, Math.round((Number(piece.price) || 400) * 0.25));
+    const dailyExtraRate = Math.max(25, Math.round(basePrice / 3));
 
-  if (paymentSelect) {
-    paymentSelect.addEventListener("change", () => {
-      showFormAlert("");
-      updatePaymentUI();
-    });
+    let total = basePrice;
+    let extraDays = 0;
+    let extraCost = 0;
+    if (days > 3) {
+      extraDays = days - 3;
+      extraCost = extraDays * dailyExtraRate;
+      total = basePrice + extraCost;
+    }
+    return { total, basePrice, extraDays, extraCost, dailyExtraRate, days };
   }
-
-  // =========================================================================
-  // 3. RENTAL DATES & PRICING CALCULATION
-  // =========================================================================
 
   function initRentalDatePickers() {
     if (!rentalStartDateInp || !rentalEndDateInp) return;
-
     const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
-    const fourDaysLater = new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate() + 3);
+    const fourDaysLater = new Date(
+      tomorrow.getFullYear(),
+      tomorrow.getMonth(),
+      tomorrow.getDate() + 3
+    );
 
     rentalStartDateInp.min = formatDateIso(today);
     rentalStartDateInp.value = formatDateIso(tomorrow);
-
     rentalEndDateInp.min = formatDateIso(tomorrow);
     rentalEndDateInp.value = formatDateIso(fourDaysLater);
 
     rentalStartDateInp.addEventListener("change", () => {
-      const startVal = rentalStartDateInp.value;
-      const dStart = parseLocalDate(startVal);
+      const dStart = parseLocalDate(rentalStartDateInp.value);
       if (!dStart) return;
-
-      rentalEndDateInp.min = startVal;
+      rentalEndDateInp.min = rentalStartDateInp.value;
       const dEnd = parseLocalDate(rentalEndDateInp.value);
-
       if (!dEnd || dEnd <= dStart) {
-        const nextEnd = new Date(dStart.getFullYear(), dStart.getMonth(), dStart.getDate() + 3);
+        const nextEnd = new Date(
+          dStart.getFullYear(),
+          dStart.getMonth(),
+          dStart.getDate() + 3
+        );
         rentalEndDateInp.value = formatDateIso(nextEnd);
       }
       recalculateTotals();
@@ -296,555 +390,1315 @@
     });
   }
 
-  function getRentalDurationDays() {
-    if (!rentalStartDateInp || !rentalEndDateInp) return 3;
-    const d1 = parseLocalDate(rentalStartDateInp.value);
-    const d2 = parseLocalDate(rentalEndDateInp.value);
-    if (!d1 || !d2) return 3;
-
-    const diffMs = d2.getTime() - d1.getTime();
-    const diffDays = Math.round(diffMs / (1000 * 60 * 60 * 24));
-    return Math.max(1, diffDays);
+  function getActiveOrderItemsPayload() {
+    if (isRentalMode && state.rentalPiece) {
+      return [{ id: state.rentalPiece.id, quantity: 1 }];
+    }
+    return state.cart.map((i) => ({
+      id: i.id,
+      quantity: Math.max(1, Number(i.quantity) || 1),
+    }));
   }
 
-  function getRentalPricing(piece) {
-    if (!piece) return { total: 0, basePrice: 0, extraDays: 0, extraCost: 0, dailyExtraRate: 25, days: 3 };
-
-    const days = getRentalDurationDays();
-    const basePrice = piece.rentalPrice
-      ? Number(piece.rentalPrice)
-      : Math.max(120, Math.round((Number(piece.price) || 400) * 0.25));
-
-    const dailyExtraRate = Math.max(25, Math.round(basePrice / 3));
-
-    let total = basePrice;
-    let extraDays = 0;
-    let extraCost = 0;
-
-    if (days > 3) {
-      extraDays = days - 3;
-      extraCost = extraDays * dailyExtraRate;
-      total = basePrice + extraCost;
+  function getLiveProductSize(productId) {
+    if (typeof window.getProductById === "function") {
+      const prod = window.getProductById(productId);
+      if (prod?.details?.size) return prod.details.size;
     }
-
-    return { total, basePrice, extraDays, extraCost, dailyExtraRate, days };
+    return null;
   }
 
-  function getBaseSubtotal() {
-    if (isRentalMode) {
-      const { total, basePrice, extraDays, extraCost, dailyExtraRate, days } = getRentalPricing(rentalPiece);
-
-      if (rentalDurationPill) {
-        rentalDurationPill.textContent = `${days} ${days === 1 ? "Day" : "Days"} Rental`;
-      }
-      if (rentalBreakdownEl) {
-        if (days <= 3) {
-          rentalBreakdownEl.textContent = `3-Day baseline rate: ${fmt(basePrice)} (Couture care included)`;
-        } else {
-          rentalBreakdownEl.textContent = `Baseline (3 days): ${fmt(basePrice)} + ${extraDays} extra days @ ${fmt(dailyExtraRate)}/day (${fmt(extraCost)})`;
-        }
-      }
-      const liveItemPrice = document.getElementById("rental-item-live-price");
-      if (liveItemPrice) liveItemPrice.textContent = fmt(total);
-
-      return total;
+  // =========================================================================
+  // 3. TOTALS & STRIPE ELEMENTS AMOUNT SYNC
+  // =========================================================================
+  function updateSubmitButtonLabel() {
+    if (!submitBtnText) return;
+    if (state.paymentMethod === "cash_on_delivery") {
+      submitBtnText.textContent = isRentalMode
+        ? "Confirm Rental (Cash on Delivery)"
+        : `Place Order (${fmt(state.pricing.grandTotal)}) — Cash on Delivery`;
+    } else {
+      submitBtnText.textContent = isRentalMode
+        ? `Confirm & Pay ${fmt(state.pricing.grandTotal)}`
+        : `Pay ${fmt(state.pricing.grandTotal)}`;
     }
-
-    const cart = getCart();
-    return cart.reduce(
-      (s, i) => s + (Number(i.price) || 0) * (Number(i.quantity) || 0),
-      0
-    );
   }
 
   function recalculateTotals() {
-    const subtotal = getBaseSubtotal();
-    const method = deliverySelect ? deliverySelect.value : "";
-    const shippingFee = getShippingFee(method);
-    const provinceCode = provinceSelect ? provinceSelect.value : "ON";
-    const tax = getCanadianTax(provinceCode, subtotal + shippingFee);
-    const grandTotal = Math.round((subtotal + shippingFee + tax.amount) * 100) / 100;
+    let subtotal = 0;
+
+    if (isRentalMode) {
+      const rp = getRentalPricing(state.rentalPiece);
+      subtotal = rp.total;
+      if (rentalDurationPill) {
+        rentalDurationPill.textContent = `${rp.days} ${rp.days === 1 ? "Day" : "Days"} Rental`;
+      }
+      if (rentalBreakdownEl) {
+        rentalBreakdownEl.textContent =
+          rp.days <= 3
+            ? `3-Day baseline rate: ${fmt(rp.basePrice)} (Couture care included)`
+            : `Baseline (3 days): ${fmt(rp.basePrice)} + ${rp.extraDays} extra days @ ${fmt(rp.dailyExtraRate)}/day (${fmt(rp.extraCost)})`;
+      }
+      const liveItemPrice = document.getElementById("rental-item-live-price");
+      if (liveItemPrice) liveItemPrice.textContent = fmt(subtotal);
+    } else {
+      subtotal = state.cart.reduce(
+        (s, i) => s + (Number(i.price) || 0) * (Number(i.quantity) || 0),
+        0
+      );
+    }
+
+    let shippingFee = 0;
+    let shippingText = "Calculated by postal code";
+    let taxProvince = "ON";
+
+    if (state.fulfillmentMethod === "pickup") {
+      shippingFee = 0;
+      shippingText = "Complimentary (CA$0.00)";
+      taxProvince = state.config.showroom?.province || "ON";
+      if (deliveryLabelEl) {
+        deliveryLabelEl.textContent = "Local Pickup (Toronto Showroom)";
+      }
+    } else if (isRentalMode && state.useWhiteGloveCourier) {
+      shippingFee = 25;
+      shippingText = "CA$25.00 (White Glove GTA Courier)";
+      taxProvince = "ON";
+      if (deliveryLabelEl) {
+        deliveryLabelEl.textContent = "White Glove Courier";
+      }
+    } else {
+      taxProvince = provinceSelect ? provinceSelect.value : "ON";
+      if (deliveryLabelEl) {
+        deliveryLabelEl.textContent = "Shipping (Canada Post)";
+      }
+      if (state.selectedRate) {
+        shippingFee = Number(state.selectedRate.price) || 0;
+        const eta =
+          state.selectedRate.expectedDeliveryDate ||
+          state.selectedRate.transitDays ||
+          "";
+        shippingText = `${fmt(shippingFee)} · ${state.selectedRate.serviceName}${eta ? ` (${eta})` : ""}`;
+      } else if (state.ratesError) {
+        shippingText = "Unavailable — see shipping section";
+      }
+    }
+
+    const taxCfg = CANADIAN_TAX_RATES[taxProvince] || CANADIAN_TAX_RATES.ON;
+    const taxAmount =
+      Math.round(Math.max(0, subtotal + shippingFee) * taxCfg.rate * 100) / 100;
+    const grandTotal =
+      Math.round((subtotal + shippingFee + taxAmount) * 100) / 100;
+
+    state.pricing = {
+      subtotal,
+      shippingFee,
+      tax: { province: taxProvince, label: taxCfg.label, amount: taxAmount },
+      grandTotal,
+    };
 
     if (subtotalEl) subtotalEl.textContent = fmt(subtotal);
-    if (taxLabelEl) taxLabelEl.textContent = `Estimated Tax (${tax.province} ${tax.label})`;
-    if (taxEl) taxEl.textContent = fmt(tax.amount);
+    if (deliveryCostEl) deliveryCostEl.textContent = shippingText;
+    if (taxLabelEl) {
+      taxLabelEl.textContent = `Estimated Tax (${taxProvince} ${taxCfg.label})`;
+    }
+    if (taxEl) taxEl.textContent = fmt(taxAmount);
     if (totalEl) totalEl.textContent = fmt(grandTotal);
+
+    if (deliveryRatePreviewEl) {
+      if (state.selectedRate) {
+        deliveryRatePreviewEl.textContent = `${fmt(state.selectedRate.price)} · ${state.selectedRate.serviceName}`;
+      } else if (isRentalMode && state.useWhiteGloveCourier) {
+        deliveryRatePreviewEl.textContent = "CA$25.00 · White Glove GTA Courier";
+      } else {
+        deliveryRatePreviewEl.textContent = "Calculated by postal code";
+      }
+    }
+
+    updateSubmitButtonLabel();
+    syncStripeElementsAmount(grandTotal);
+  }
+
+  // =========================================================================
+  // 4. SPLIT-SCREEN FULFILLMENT SWITCHING
+  // =========================================================================
+  function setFulfillmentMethod(method) {
+    state.fulfillmentMethod = method === "pickup" ? "pickup" : "delivery";
+    const isDelivery = state.fulfillmentMethod === "delivery";
+
+    if (deliveryCard) {
+      deliveryCard.classList.toggle("is-selected", isDelivery);
+      deliveryCard.setAttribute("aria-checked", String(isDelivery));
+    }
+    if (pickupCard) {
+      pickupCard.classList.toggle("is-selected", !isDelivery);
+      pickupCard.setAttribute("aria-checked", String(!isDelivery));
+    }
+
+    if (shippingSection) {
+      shippingSection.style.display = isDelivery ? "flex" : "none";
+    }
+    if (paymentStepIndex) {
+      paymentStepIndex.textContent = isDelivery ? "04" : "03";
+    }
+
+    // Clear shipping errors when switching to pickup
+    if (!isDelivery && shippingSection) {
+      shippingSection
+        .querySelectorAll(".field-error")
+        .forEach((el) => el.classList.remove("field-error"));
+      shippingSection
+        .querySelectorAll(".field-error-msg")
+        .forEach((el) => el.remove());
+    }
+
+    recalculateTotals();
+  }
+
+  if (deliveryCard) {
+    deliveryCard.addEventListener("click", () => setFulfillmentMethod("delivery"));
+  }
+  if (pickupCard) {
+    pickupCard.addEventListener("click", () => setFulfillmentMethod("pickup"));
+  }
+
+  // =========================================================================
+  // 5. CANADA POST LIVE RATES & ADDRESS AUTOCOMPLETE
+  // =========================================================================
+  function renderShippingRates() {
+    if (!ratesListEl) return;
+
+    if (isRentalMode && state.useWhiteGloveCourier) {
+      ratesListEl.innerHTML = `
+        <div class="rates-empty-state">
+          White Glove Toronto / GTA Courier selected (<strong>CA$25.00</strong>). Uncheck above to use Canada Post rates.
+        </div>
+      `;
+      return;
+    }
+
+    if (state.ratesError) {
+      ratesListEl.innerHTML = `<div class="rates-error-state">${escapeHtml(state.ratesError)}</div>`;
+      return;
+    }
+
+    if (!Array.isArray(state.rates) || state.rates.length === 0) {
+      ratesListEl.innerHTML = `
+        <div class="rates-empty-state">
+          Enter your Canadian postal code above to retrieve live Canada Post shipping rates and delivery estimates.
+        </div>
+      `;
+      return;
+    }
+
+    ratesListEl.innerHTML = state.rates
+      .map((rate) => {
+        const isSelected =
+          state.selectedRate && state.selectedRate.serviceCode === rate.serviceCode;
+        const etaParts = [];
+        if (rate.expectedDeliveryDate) {
+          etaParts.push(`Est. delivery: ${rate.expectedDeliveryDate}`);
+        } else if (rate.transitDays) {
+          etaParts.push(`Est. transit: ${rate.transitDays}`);
+        }
+        if (rate.guaranteed) etaParts.push("Guaranteed");
+
+        return `
+          <label class="rate-option-card ${isSelected ? "is-selected" : ""}">
+            <span class="rate-option-left">
+              <input
+                type="radio"
+                name="canada_post_service"
+                value="${escapeHtml(rate.serviceCode)}"
+                ${isSelected ? "checked" : ""}
+              >
+              <span>
+                <span class="rate-option-name">Canada Post ${escapeHtml(rate.serviceName)}</span>
+                <span class="rate-option-eta">${escapeHtml(etaParts.join(" · ") || "Standard tracked parcel")}</span>
+              </span>
+            </span>
+            <span class="rate-option-price">${fmt(rate.price)}</span>
+          </label>
+        `;
+      })
+      .join("");
+  }
+
+  async function fetchCanadaPostRates() {
+    if (isRentalMode && state.useWhiteGloveCourier) {
+      renderShippingRates();
+      recalculateTotals();
+      return;
+    }
+
+    const normPostal = normalizePostal(postalInp?.value || "");
+    if (!normPostal) {
+      state.rates = [];
+      state.selectedRate = null;
+      state.ratesError = null;
+      renderShippingRates();
+      recalculateTotals();
+      return;
+    }
+
+    if (ratesListEl) {
+      ratesListEl.innerHTML =
+        '<div class="rates-empty-state">Retrieving live Canada Post rates…</div>';
+    }
+
+    try {
+      const res = await fetch("/api/canada-post/rates", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          postalCode: normPostal,
+          items: getActiveOrderItemsPayload(),
+          serviceCode: state.selectedRate?.serviceCode || null,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        state.rates = [];
+        state.selectedRate = null;
+        state.ratesError =
+          data.error || "Could not retrieve Canada Post shipping rates.";
+      } else {
+        state.rates = Array.isArray(data.rates) ? data.rates : [];
+        state.selectedRate = data.selectedRate || state.rates[0] || null;
+        state.ratesError = null;
+      }
+    } catch (err) {
+      state.rates = [];
+      state.selectedRate = null;
+      state.ratesError =
+        "Unable to reach Canada Post rating service. Please try again.";
+    }
+
+    renderShippingRates();
+    recalculateTotals();
+  }
+
+  if (ratesListEl) {
+    ratesListEl.addEventListener("change", (e) => {
+      const radio = e.target.closest('input[name="canada_post_service"]');
+      if (!radio) return;
+      const found = state.rates.find((r) => r.serviceCode === radio.value);
+      if (found) {
+        state.selectedRate = found;
+        renderShippingRates();
+        recalculateTotals();
+      }
+    });
+  }
+
+  if (refreshRatesBtn) {
+    refreshRatesBtn.addEventListener("click", () => {
+      const val = postalInp?.value || "";
+      if (!normalizePostal(val)) {
+        showFieldError(
+          postalInp,
+          "Please enter a valid Canadian postal code (e.g. M5V 2Z3)"
+        );
+        postalInp?.focus();
+        return;
+      }
+      postalInp.value = formatPostal(val);
+      fetchCanadaPostRates();
+    });
+  }
+
+  if (postalInp) {
+    let postalDebounce = null;
+    postalInp.addEventListener("input", () => {
+      clearTimeout(postalDebounce);
+      const norm = normalizePostal(postalInp.value);
+      if (!norm) {
+        if (state.rates.length > 0 || state.ratesError) {
+          state.rates = [];
+          state.selectedRate = null;
+          state.ratesError = null;
+          renderShippingRates();
+          recalculateTotals();
+        }
+        return;
+      }
+      postalDebounce = setTimeout(() => {
+        postalInp.value = formatPostal(norm);
+        fetchCanadaPostRates();
+      }, 400);
+    });
   }
 
   if (provinceSelect) {
-    provinceSelect.addEventListener("change", () => {
-      recalculateTotals();
+    provinceSelect.addEventListener("change", recalculateTotals);
+  }
+
+  if (rentalWhiteGloveToggle) {
+    rentalWhiteGloveToggle.addEventListener("change", () => {
+      state.useWhiteGloveCourier = rentalWhiteGloveToggle.checked;
+      if (state.useWhiteGloveCourier) {
+        renderShippingRates();
+        recalculateTotals();
+      } else {
+        fetchCanadaPostRates();
+      }
+    });
+  }
+
+  // AddressComplete Autocomplete
+  let acSuggestions = [];
+  let acActiveIndex = -1;
+  let acDebounce = null;
+
+  function hideSuggestions() {
+    acSuggestions = [];
+    acActiveIndex = -1;
+    if (suggestionsListEl) {
+      suggestionsListEl.style.display = "none";
+      suggestionsListEl.innerHTML = "";
+    }
+    if (addressInp) addressInp.setAttribute("aria-expanded", "false");
+  }
+
+  function renderSuggestions(items) {
+    acSuggestions = items;
+    acActiveIndex = -1;
+    if (!suggestionsListEl) return;
+    if (!items || items.length === 0) {
+      hideSuggestions();
+      return;
+    }
+    suggestionsListEl.innerHTML = items
+      .map(
+        (item, idx) => `
+      <li class="address-suggestion-item" role="option" data-index="${idx}">
+        <div>
+          <span class="suggestion-main">${escapeHtml(item.text)}</span>
+          ${item.description ? `<span class="suggestion-sub">${escapeHtml(item.description)}</span>` : ""}
+        </div>
+        ${item.next === "Find" ? '<span class="suggestion-drill">Expand ›</span>' : ""}
+      </li>
+    `
+      )
+      .join("");
+    suggestionsListEl.style.display = "block";
+    if (addressInp) addressInp.setAttribute("aria-expanded", "true");
+  }
+
+  async function selectSuggestion(item) {
+    if (!item) return;
+    if (item.next === "Find") {
+      try {
+        const res = await fetch(
+          `/api/address-autocomplete/find?q=${encodeURIComponent(addressInp.value.trim())}&lastId=${encodeURIComponent(item.id)}`
+        );
+        const data = await res.json();
+        if (data.ok) {
+          renderSuggestions(data.suggestions || []);
+        }
+      } catch (_) {}
+      return;
+    }
+
+    hideSuggestions();
+    try {
+      const res = await fetch(
+        `/api/address-autocomplete/retrieve?id=${encodeURIComponent(item.id)}`
+      );
+      const data = await res.json();
+      if (data.ok && data.address) {
+        if (addressInp) addressInp.value = data.address.street || "";
+        if (unitInp && data.address.unit) unitInp.value = data.address.unit;
+        if (cityInp && data.address.city) cityInp.value = data.address.city;
+        if (
+          provinceSelect &&
+          data.address.province &&
+          provinceSelect.querySelector(`option[value="${data.address.province}"]`)
+        ) {
+          provinceSelect.value = data.address.province;
+        }
+        if (postalInp && data.address.postalCode) {
+          postalInp.value = formatPostal(data.address.postalCode);
+          await fetchCanadaPostRates();
+        } else {
+          recalculateTotals();
+        }
+      }
+    } catch (_) {}
+  }
+
+  if (addressInp) {
+    addressInp.addEventListener("input", () => {
+      if (!state.config.addressCompleteConfigured) return;
+      clearTimeout(acDebounce);
+      const query = addressInp.value.trim();
+      if (query.length < 3) {
+        hideSuggestions();
+        return;
+      }
+      acDebounce = setTimeout(async () => {
+        try {
+          const res = await fetch(
+            `/api/address-autocomplete/find?q=${encodeURIComponent(query)}`
+          );
+          const data = await res.json();
+          if (data.ok && Array.isArray(data.suggestions)) {
+            renderSuggestions(data.suggestions);
+          } else {
+            hideSuggestions();
+          }
+        } catch (_) {
+          hideSuggestions();
+        }
+      }, 280);
+    });
+
+    addressInp.addEventListener("keydown", (e) => {
+      if (!acSuggestions.length || suggestionsListEl?.style.display === "none") {
+        return;
+      }
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        acActiveIndex = (acActiveIndex + 1) % acSuggestions.length;
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        acActiveIndex =
+          (acActiveIndex - 1 + acSuggestions.length) % acSuggestions.length;
+      } else if (e.key === "Enter" && acActiveIndex >= 0) {
+        e.preventDefault();
+        selectSuggestion(acSuggestions[acActiveIndex]);
+        return;
+      } else if (e.key === "Escape") {
+        hideSuggestions();
+        return;
+      }
+      suggestionsListEl
+        ?.querySelectorAll(".address-suggestion-item")
+        .forEach((el, idx) => {
+          el.classList.toggle("is-active", idx === acActiveIndex);
+        });
+    });
+
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest(".address-autocomplete-wrap")) {
+        hideSuggestions();
+      }
+    });
+  }
+
+  if (suggestionsListEl) {
+    suggestionsListEl.addEventListener("click", (e) => {
+      const li = e.target.closest(".address-suggestion-item");
+      if (!li) return;
+      const idx = Number(li.getAttribute("data-index"));
+      selectSuggestion(acSuggestions[idx]);
     });
   }
 
   // =========================================================================
-  // 4. SHIPPING & FULFILLMENT DYNAMICS
+  // 6. STRIPE ELEMENTS (EXPRESS CHECKOUT + PAYMENT ELEMENT) & COD TOGGLE
   // =========================================================================
+  function setPaymentMethod(method) {
+    state.paymentMethod =
+      method === "cash_on_delivery" ? "cash_on_delivery" : "stripe";
+    const isStripe = state.paymentMethod === "stripe";
 
-  function updateShippingUI() {
-    if (!deliverySelect) {
-      recalculateTotals();
+    if (payTabStripe) {
+      payTabStripe.classList.toggle("is-active", isStripe);
+      payTabStripe.setAttribute("aria-selected", String(isStripe));
+    }
+    if (payTabCod) {
+      payTabCod.classList.toggle("is-active", !isStripe);
+      payTabCod.setAttribute("aria-selected", String(!isStripe));
+    }
+    if (stripePaymentSection) {
+      stripePaymentSection.style.display = isStripe ? "flex" : "none";
+    }
+    if (codPaymentSection) {
+      codPaymentSection.style.display = isStripe ? "none" : "block";
+    }
+    showFormAlert("");
+    updateSubmitButtonLabel();
+  }
+
+  if (payTabStripe) {
+    payTabStripe.addEventListener("click", () => setPaymentMethod("stripe"));
+  }
+  if (payTabCod) {
+    payTabCod.addEventListener("click", () =>
+      setPaymentMethod("cash_on_delivery")
+    );
+  }
+
+  function initStripeElements(amountCad) {
+    if (!state.config.stripeConfigured || !state.config.publishableKey) {
+      if (stripeConfigNotice) {
+        stripeConfigNotice.textContent =
+          "Stripe is not configured on the server yet. Please configure STRIPE_PUBLISHABLE_KEY and STRIPE_SECRET_KEY in .env or select Cash on Delivery.";
+        stripeConfigNotice.style.display = "block";
+      }
       return;
     }
 
-    const method = deliverySelect.value;
-    const cpBox = ensureCanadaPostWidget();
-    if (cpBox) {
-      if (method === "canada_post_post_office") {
-        cpBox.style.display = "block";
-        if (typeof cpBox.loadCanadaPostOptions === "function" && !selectedCanadaPostOffice) {
-          cpBox.loadCanadaPostOptions();
+    if (typeof window.Stripe !== "function") {
+      if (stripeConfigNotice) {
+        stripeConfigNotice.textContent =
+          "Stripe.js failed to load. Please refresh the page or check your connection.";
+        stripeConfigNotice.style.display = "block";
+      }
+      return;
+    }
+
+    const cents = Math.max(50, Math.round((Number(amountCad) || 1) * 100));
+    state.elementsAmountCents = cents;
+    state.stripe = window.Stripe(state.config.publishableKey);
+
+    state.elements = state.stripe.elements({
+      mode: "payment",
+      amount: cents,
+      currency: "cad",
+      appearance: {
+        theme: "flat",
+        variables: {
+          colorPrimary: "#111111",
+          colorBackground: "#FFFFFF",
+          colorText: "#111111",
+          colorDanger: "#a93226",
+          fontFamily: '"Plus Jakarta Sans", -apple-system, sans-serif',
+          borderRadius: "0px",
+          spacingUnit: "4px",
+        },
+        rules: {
+          ".Input": {
+            border: "1px solid #E8E5DF",
+            boxShadow: "none",
+            padding: "12px 14px",
+          },
+          ".Input:focus": {
+            border: "1px solid #111111",
+            boxShadow: "0 0 0 1px #111111",
+          },
+          ".Label": {
+            fontSize: "11px",
+            fontWeight: "600",
+            letterSpacing: "0.12em",
+            textTransform: "uppercase",
+          },
+        },
+      },
+    });
+
+    // Express Checkout Element (Apple Pay, Google Pay, Link — shown only if eligible)
+    const expressEl = state.elements.create("expressCheckout", {
+      emailRequired: true,
+      phoneNumberRequired: true,
+      layout: {
+        maxColumns: 2,
+        maxRows: 1,
+        overflow: "auto",
+      },
+    });
+
+    expressEl.on("ready", ({ availablePaymentMethods }) => {
+      const hasAny =
+        availablePaymentMethods &&
+        Object.values(availablePaymentMethods).some(Boolean);
+      if (expressWrapper) {
+        expressWrapper.style.display = hasAny ? "block" : "none";
+      }
+    });
+
+    expressEl.on("click", (event) => {
+      // If Delivery is selected, ensure valid postal/address & shipping rate exist before sheet opens
+      if (state.fulfillmentMethod === "delivery") {
+        if (!validateDeliverySection()) {
+          showFormAlert(
+            "Please complete your Canadian delivery address and select a Canada Post shipping option before Express Checkout."
+          );
+          event.reject();
+          return;
         }
-      } else {
-        cpBox.style.display = "none";
       }
-    }
+      event.resolve({
+        emailRequired: true,
+        phoneNumberRequired: true,
+      });
+    });
 
-    if (method === "showroom_pickup" || method === "showroom_fitting") {
-      if (addressLabel) addressLabel.innerHTML = "Studio Fitting & Collection Location";
-      if (addressInput) {
-        addressInput.value = "Monroe Studio Showroom — Queen St W, Toronto, ON";
-        addressInput.readOnly = true;
-      }
-      if (cityInput && !cityInput.value.trim()) cityInput.value = "Toronto";
-      if (provinceSelect) provinceSelect.value = "ON";
-      if (postalInput) {
-        postalInput.value = "M5V 2Z3";
-        postalInput.readOnly = true;
-      }
-      if (deliveryCostEl) deliveryCostEl.textContent = "Complimentary Studio Showroom Collection";
-    } else if (method === "white_glove_courier") {
-      if (addressLabel) addressLabel.innerHTML = 'Toronto / GTA Delivery Address <span class="req">*</span>';
-      if (addressInput && addressInput.readOnly) {
-        addressInput.value = "";
-        addressInput.readOnly = false;
-      }
-      if (postalInput && postalInput.readOnly) {
-        postalInput.value = "";
-        postalInput.readOnly = false;
-      }
-      if (deliveryCostEl) deliveryCostEl.textContent = "CA$25.00 (Same-Day White Glove Hand-Delivery)";
-    } else if (method === "canada_post_xpresspost") {
-      if (addressLabel) addressLabel.innerHTML = 'Street Address <span class="req">*</span>';
-      if (addressInput && addressInput.readOnly) {
-        addressInput.value = "";
-        addressInput.readOnly = false;
-      }
-      if (postalInput && postalInput.readOnly) {
-        postalInput.value = "";
-        postalInput.readOnly = false;
-      }
-      if (deliveryCostEl) deliveryCostEl.textContent = "CA$35.00 (1–2 Business Days Expedited)";
-    } else if (method === "canada_post_returnable") {
-      if (addressLabel) addressLabel.innerHTML = 'Street Address <span class="req">*</span>';
-      if (addressInput && addressInput.readOnly) {
-        addressInput.value = "";
-        addressInput.readOnly = false;
-      }
-      if (postalInput && postalInput.readOnly) {
-        postalInput.value = "";
-        postalInput.readOnly = false;
-      }
-      if (deliveryCostEl) deliveryCostEl.textContent = "CA$35.00 (Tracked Expedited + Prepaid Return Label)";
-    } else if (method === "international") {
-      if (addressLabel) addressLabel.innerHTML = 'International Street Address <span class="req">*</span>';
-      if (postalLabel) postalLabel.innerHTML = 'Postal / Zip Code <span class="req">*</span>';
-      if (addressInput && addressInput.readOnly) {
-        addressInput.value = "";
-        addressInput.readOnly = false;
-      }
-      if (postalInput && postalInput.readOnly) {
-        postalInput.value = "";
-        postalInput.readOnly = false;
-      }
-      if (provinceSelect) provinceSelect.value = "OTHER";
-      if (deliveryCostEl) deliveryCostEl.textContent = "Calculated at dispatch (DHL Express)";
-    } else {
-      if (addressLabel) addressLabel.innerHTML = 'Street Address <span class="req">*</span>';
-      if (postalLabel) postalLabel.innerHTML = 'Postal Code <span class="req">*</span>';
-      if (addressInput && addressInput.readOnly) {
-        addressInput.value = "";
-        addressInput.readOnly = false;
-      }
-      if (postalInput && postalInput.readOnly) {
-        postalInput.value = "";
-        postalInput.readOnly = false;
-      }
-      if (deliveryCostEl) {
-        deliveryCostEl.textContent = isRentalMode
-          ? "Tracked returnable shipping with prepaid return label"
-          : "Complimentary on Archival Orders";
-      }
-    }
+    expressEl.on("confirm", async (event) => {
+      await handleStripeConfirmation({
+        expressBillingDetails: event.billingDetails || null,
+        paymentFailedCallback: event.paymentFailed,
+      });
+    });
 
-    recalculateTotals();
+    expressEl.mount("#express-checkout-element");
+    state.expressElement = expressEl;
+
+    // Standard Payment Element
+    const paymentEl = state.elements.create("payment", {
+      layout: "tabs",
+    });
+    paymentEl.mount("#payment-element");
+    state.paymentElement = paymentEl;
   }
 
-  if (deliverySelect) {
-    deliverySelect.addEventListener("change", updateShippingUI);
-  }
-
-  function ensureCanadaPostWidget() {
-    if (!deliverySelect) return null;
-    let box = document.getElementById("canada-post-branch-box");
-    if (box) return box;
-
-    box = document.createElement("div");
-    box.id = "canada-post-branch-box";
-    box.className = "checkout-field canada-post-box";
-    box.style.display = "none";
-    box.innerHTML = `
-      <div class="canada-post-header">
-        <div class="canada-post-title-wrap">
-          <span class="canada-post-badge">Canada Post</span>
-          <label for="canada-post-office-select" class="canada-post-label">Post Office Branch <span class="req">*</span></label>
-        </div>
-        <button type="button" id="canada-post-find-btn" class="canada-post-find-btn">Find Branches</button>
-      </div>
-      <select id="canada-post-office-select" name="canada_post_office_id" class="canada-post-select">
-        <option value="">Enter your city and click "Find Branches"…</option>
-      </select>
-      <div id="canada-post-rate-info" class="canada-post-rate-info">
-        <span>Real Canada Post branches &amp; shipping cost will load for your city.</span>
-      </div>
-    `;
-
-    const parentField = deliverySelect.closest(".checkout-field") || deliverySelect.parentElement;
-    if (parentField && parentField.parentNode) {
-      parentField.parentNode.insertBefore(box, parentField.nextSibling);
-    }
-
-    const findBtn = document.getElementById("canada-post-find-btn");
-    const officeSelect = document.getElementById("canada-post-office-select");
-    const rateInfoEl = document.getElementById("canada-post-rate-info");
-
-    async function updateRateForPostal(postalToRate) {
-      const cleanPostal = postalToRate && /^[A-Za-z]\d[A-Za-z]\s?\d[A-Za-z]\d$/.test(postalToRate.trim())
-        ? postalToRate.trim()
-        : "M5V 2Z3";
+  function syncStripeElementsAmount(grandTotalCad) {
+    if (!state.elements) return;
+    const nextCents = Math.max(50, Math.round((Number(grandTotalCad) || 1) * 100));
+    if (nextCents !== state.elementsAmountCents) {
+      state.elementsAmountCents = nextCents;
       try {
-        const rateRes = await fetch("/api/canada-post/rates", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ postalCode: cleanPostal, serviceCode: "DOM.EP" }),
-        });
-        const rateData = await rateRes.json();
-        if (rateData.ok && rateData.selectedRate) {
-          dynamicCanadaPostFee = Number(rateData.selectedRate.price) || 18.5;
-          if (rateInfoEl) {
-            rateInfoEl.innerHTML = `
-              <span>${rateData.selectedRate.serviceName} (${rateData.selectedRate.transitDays || "2–5 business days"})</span>
-              <span class="canada-post-rate-price">CA$${dynamicCanadaPostFee.toFixed(2)}</span>
-            `;
-          }
-          if (deliveryCostEl) {
-            deliveryCostEl.textContent = `CA$${dynamicCanadaPostFee.toFixed(2)} (Canada Post Post Office Pickup)`;
-          }
-          recalculateTotals();
-        }
+        state.elements.update({ amount: nextCents });
       } catch (_) {}
     }
+  }
 
-    async function loadCanadaPostOptions() {
-      const rawCity = (cityInput && cityInput.value.trim()) || "";
-      const rawPostal = (postalInput && postalInput.value.trim()) || "";
-      const searchCity = rawCity || (!rawPostal ? "Toronto" : "");
-      if (findBtn) findBtn.textContent = "Searching…";
-      try {
-        const params = new URLSearchParams();
-        if (searchCity) params.set("city", searchCity);
-        if (rawPostal) params.set("postalCode", rawPostal);
+  // =========================================================================
+  // 7. FORM VALIDATION & ORDER SUBMISSION
+  // =========================================================================
+  function validateDeliverySection() {
+    let ok = true;
+    let firstInvalid = null;
 
-        const offRes = await fetch(`/api/canada-post/post-offices?${params.toString()}`);
-        const offData = await offRes.json();
+    const addrVal = addressInp?.value.trim() || "";
+    if (!addrVal || addrVal.length < 3) {
+      showFieldError(addressInp, "Please enter a complete street address");
+      if (!firstInvalid) firstInvalid = addressInp;
+      ok = false;
+    }
 
-        if (offData.ok && Array.isArray(offData.offices) && officeSelect) {
-          officeSelect.innerHTML = offData.offices
-            .map(
-              (o) =>
-                `<option value="${escapeHtml(o.officeId)}" data-name="${escapeHtml(o.name)}" data-address="${escapeHtml(o.address)}" data-city="${escapeHtml(o.city)}" data-province="${escapeHtml(o.province || "")}" data-postal="${escapeHtml(o.postalCode || "")}">${escapeHtml(o.name)} — ${escapeHtml(o.address)}, ${escapeHtml(o.city)}${o.postalCode ? ` (${escapeHtml(o.postalCode)})` : ""} · ${o.distanceKm} km</option>`
-            )
-            .join("");
+    const cityVal = cityInp?.value.trim() || "";
+    if (!cityVal || cityVal.length < 2) {
+      showFieldError(cityInp, "Please enter your city");
+      if (!firstInvalid) firstInvalid = cityInp;
+      ok = false;
+    }
 
-          const first = offData.offices[0];
-          if (first) {
-            selectedCanadaPostOffice = {
-              id: first.officeId,
-              name: `${first.name} — ${first.address}, ${first.city}`,
-            };
-            if (addressInput) addressInput.value = `${first.name}, ${first.address}`;
-            if (cityInput && first.city && !rawCity) cityInput.value = first.city;
-            if (postalInput && first.postalCode) postalInput.value = first.postalCode;
-            if (provinceSelect && first.province && provinceSelect.querySelector(`option[value="${first.province}"]`)) {
-              provinceSelect.value = first.province;
-            }
-            await updateRateForPostal(first.postalCode || rawPostal);
-          }
-        } else if (rateInfoEl) {
-          rateInfoEl.textContent = offData.error || "No Canada Post branches found for that city.";
-        }
-      } catch (err) {
-        if (rateInfoEl) rateInfoEl.textContent = "Could not load Canada Post branches. Please check your city or postal code.";
-      } finally {
-        if (findBtn) findBtn.textContent = "Find Branches";
+    const postalVal = postalInp?.value.trim() || "";
+    if (!postalVal || !normalizePostal(postalVal)) {
+      showFieldError(
+        postalInp,
+        "Please enter a valid Canadian postal code (e.g. M5V 2Z3)"
+      );
+      if (!firstInvalid) firstInvalid = postalInp;
+      ok = false;
+    }
+
+    if (!(isRentalMode && state.useWhiteGloveCourier)) {
+      if (!state.selectedRate) {
+        showFormAlert(
+          state.ratesError ||
+            "Please select a Canada Post shipping option before completing your order."
+        );
+        ok = false;
       }
     }
 
-    if (findBtn) {
-      findBtn.addEventListener("click", loadCanadaPostOptions);
-    }
-    if (officeSelect) {
-      officeSelect.addEventListener("change", async () => {
-        const opt = officeSelect.options[officeSelect.selectedIndex];
-        if (opt && opt.value) {
-          const bName = opt.getAttribute("data-name") || "";
-          const bAddr = opt.getAttribute("data-address") || "";
-          const bCity = opt.getAttribute("data-city") || "";
-          const bProv = opt.getAttribute("data-province") || "";
-          const bPostal = opt.getAttribute("data-postal") || "";
-
-          selectedCanadaPostOffice = {
-            id: opt.value,
-            name: `${bName} — ${bAddr}, ${bCity}`,
-          };
-          if (addressInput) addressInput.value = `${bName}, ${bAddr}`;
-          if (cityInput && bCity) cityInput.value = bCity;
-          if (postalInput && bPostal) postalInput.value = bPostal;
-          if (provinceSelect && bProv && provinceSelect.querySelector(`option[value="${bProv}"]`)) {
-            provinceSelect.value = bProv;
-          }
-          await updateRateForPostal(bPostal);
-        }
-      });
-    }
-
-    if (cityInput) {
-      let cityDebounce = null;
-      cityInput.addEventListener("input", () => {
-        if (!deliverySelect || deliverySelect.value !== "canada_post_post_office") return;
-        clearTimeout(cityDebounce);
-        const val = cityInput.value.trim();
-        if (val.length < 3) return;
-        cityDebounce = setTimeout(() => {
-          loadCanadaPostOptions();
-        }, 650);
-      });
-    }
-
-    box.loadCanadaPostOptions = loadCanadaPostOptions;
-    return box;
+    if (firstInvalid) firstInvalid.focus();
+    return ok;
   }
 
-  function setupDeliveryOptionsForMode() {
-    if (!deliverySelect) return;
+  function validateForm({ allowMissingContactFromExpress = false } = {}) {
+    clearErrors();
+    let ok = true;
+    let firstInvalid = null;
+
     if (isRentalMode) {
-      deliverySelect.innerHTML = `
-        <option value="showroom_fitting" selected>Studio Showroom Fitting & Collection (Toronto, ON — Complimentary)</option>
-        <option value="white_glove_courier">White Glove Toronto / GTA Courier (+ CA$25.00)</option>
-        <option value="canada_post_returnable">Canada Post Tracked Expedited with Prepaid Return Label (+ CA$35.00)</option>
-        <option value="canada_post_post_office">Canada Post — Deliver to Post Office (Select Branch)</option>
-      `;
-    } else {
-      deliverySelect.innerHTML = `
-        <option value="canada_post_expedited" selected>Canada Post Expedited Parcel (3–5 business days)</option>
-        <option value="canada_post_post_office">Canada Post — Deliver to Post Office (Select Branch)</option>
-        <option value="canada_post_xpresspost">Canada Post Xpresspost (1–2 business days — + CA$35.00)</option>
-        <option value="showroom_pickup">Studio Showroom Pickup (Toronto, ON — By Appointment)</option>
-        <option value="international">Worldwide Express (DHL / FedEx International)</option>
-      `;
-    }
-    updateShippingUI();
-  }
-
-  // =========================================================================
-  // 5. PRODUCT FETCHING & RENDER
-  // =========================================================================
-
-  async function resolveRentalProduct(id) {
-    if (!id) return null;
-
-    if (typeof window.getProductById === "function") {
-      const p = window.getProductById(id);
-      if (p) return p;
-    }
-
-    if (typeof window.fetchProductsFromSupabase === "function") {
-      try {
-        const live = await window.fetchProductsFromSupabase();
-        if (Array.isArray(live)) {
-          const found = live.find((it) => String(it.id) === String(id));
-          if (found) return found;
-        }
-      } catch (_) {}
-    }
-
-    if (typeof window.getStudioProducts === "function") {
-      const prods = window.getStudioProducts();
-      if (Array.isArray(prods)) {
-        const found = prods.find((it) => String(it.id) === String(id));
-        if (found) return found;
+      const dStart = parseLocalDate(rentalStartDateInp?.value);
+      const dEnd = parseLocalDate(rentalEndDateInp?.value);
+      if (!dStart) {
+        showFieldError(rentalStartDateInp, "Please select rental start date");
+        if (!firstInvalid) firstInvalid = rentalStartDateInp;
+        ok = false;
+      }
+      if (!dEnd) {
+        showFieldError(rentalEndDateInp, "Please select rental return date");
+        if (!firstInvalid) firstInvalid = rentalEndDateInp;
+        ok = false;
+      } else if (dStart && dEnd < dStart) {
+        showFieldError(
+          rentalEndDateInp,
+          "Return date must be on or after start date"
+        );
+        if (!firstInvalid) firstInvalid = rentalEndDateInp;
+        ok = false;
       }
     }
 
-    return null;
+    if (!allowMissingContactFromExpress) {
+      if (!firstNameInp?.value.trim()) {
+        showFieldError(firstNameInp, "Please enter your first name");
+        if (!firstInvalid) firstInvalid = firstNameInp;
+        ok = false;
+      }
+      if (!lastNameInp?.value.trim()) {
+        showFieldError(lastNameInp, "Please enter your last name");
+        if (!firstInvalid) firstInvalid = lastNameInp;
+        ok = false;
+      }
+      if (!isValidEmail(emailInp?.value)) {
+        showFieldError(
+          emailInp,
+          "Please enter a valid email address for order confirmation"
+        );
+        if (!firstInvalid) firstInvalid = emailInp;
+        ok = false;
+      }
+      if (!isValidPhone(phoneInp?.value)) {
+        showFieldError(
+          phoneInp,
+          "Please enter a valid phone number (e.g. +1 416 555 0192)"
+        );
+        if (!firstInvalid) firstInvalid = phoneInp;
+        ok = false;
+      }
+    }
+
+    if (state.fulfillmentMethod === "delivery") {
+      if (!validateDeliverySection()) {
+        ok = false;
+      }
+    }
+
+    if (firstInvalid) firstInvalid.focus();
+    return ok;
   }
 
-  async function renderRentalView() {
-    setupDeliveryOptionsForMode();
-    initRentalDatePickers();
+  function buildOrderRequestPayload(expressBilling = null) {
+    let firstName = (firstNameInp?.value || "").trim();
+    let lastName = (lastNameInp?.value || "").trim();
+    let email = (emailInp?.value || "").trim();
+    let phone = (phoneInp?.value || "").trim();
 
-    if (pageKicker) pageKicker.textContent = "ARCHIVE RENTAL — MONROE STUDIO";
-    if (pageTitle) pageTitle.textContent = "Rental Reservation & Fitting";
-    if (crumbParent) {
-      crumbParent.textContent = "Archive Rental";
-      crumbParent.href = "rental.html";
+    if (expressBilling) {
+      if ((!firstName || !lastName) && expressBilling.name) {
+        const parts = String(expressBilling.name).trim().split(/\s+/);
+        firstName = firstName || parts[0] || "Client";
+        lastName = lastName || parts.slice(1).join(" ") || "Monroe";
+      }
+      if (!email && expressBilling.email) email = expressBilling.email;
+      if (!phone && expressBilling.phone) phone = expressBilling.phone;
     }
-    if (crumbActive) crumbActive.textContent = "Rental Booking";
-    if (sectionTitle) sectionTitle.textContent = "Archival Piece for Rental";
-    if (formTitle) formTitle.textContent = "Reservation & Fitting Details";
-    if (notesLabel) notesLabel.textContent = "Rental Notes, Height/Measurements & Event Details";
-    if (disclaimerEl) disclaimerEl.textContent = "All archival rentals include complimentary couture preservation care. Security deposit hold verified prior to dispatch.";
 
-    if (rentalBanner) rentalBanner.style.display = "flex";
-    if (rentalOptionsBox) rentalOptionsBox.style.display = "block";
-    if (rentalPurposeGroup) rentalPurposeGroup.style.display = "block";
+    const isDelivery = state.fulfillmentMethod === "delivery";
+    const isWhiteGlove = isRentalMode && state.useWhiteGloveCourier;
+    const deliveryMethod = !isDelivery
+      ? isRentalMode
+        ? "showroom_fitting"
+        : "showroom_pickup"
+      : isWhiteGlove
+        ? "white_glove_courier"
+        : "canada_post";
 
-    rentalPiece = await resolveRentalProduct(rentalProductId);
+    const postalNorm = isDelivery ? normalizePostal(postalInp?.value || "") : null;
+    const shippingAddress = isDelivery
+      ? {
+          street: (addressInp?.value || "").trim(),
+          unit: (unitInp?.value || "").trim() || null,
+          city: (cityInp?.value || "").trim(),
+          province: provinceSelect?.value || "ON",
+          postalCode: postalNorm ? formatPostal(postalNorm) : "",
+          country: "CA",
+        }
+      : null;
 
-    if (!rentalPiece) {
-      rentalPiece = {
-        id: rentalProductId || "rental_archive_item",
-        brand: "Monroe Archive",
-        title: "Selected Archival Piece",
-        rentalPrice: 180,
-        price: 750,
-        images: ["img/Monreo.png"],
-        rentalAvailable: true
+    let rentalDetails = null;
+    if (isRentalMode) {
+      const rp = getRentalPricing(state.rentalPiece);
+      rentalDetails = {
+        startDate: rentalStartDateInp?.value || "",
+        endDate: rentalEndDateInp?.value || "",
+        days: rp.days,
+        purpose: rentalPurposeSelect?.value || "Editorial / Photoshoot",
+        depositAmount: 250,
       };
     }
 
-    emptyEl.style.display = "none";
-    layoutEl.style.display = "grid";
-
-    if (itemsCount) itemsCount.textContent = "1 archival piece";
-
-    const imgSrc = escapeHtml(sanitizeImageUrl((rentalPiece.images && rentalPiece.images[0]) || "img/Monreo.png"));
-    const brand = escapeHtml(rentalPiece.brand || "Monroe Archive");
-    const title = escapeHtml(rentalPiece.title || "Archival piece");
-    const baseRentalFee = rentalPiece.rentalPrice || Math.max(120, Math.round((Number(rentalPiece.price) || 400) * 0.25));
-
-    if (itemsList) {
-      itemsList.innerHTML = `
-        <div class="checkout-item checkout-rental-item" data-id="${escapeHtml(rentalPiece.id)}">
-          <img
-            src="${imgSrc}"
-            alt="${brand} ${title}"
-            class="checkout-item-img"
-            loading="lazy"
-            onerror="this.onerror=null;this.src='img/Monreo.png';"
-          >
-          <div class="checkout-item-info">
-            <span class="checkout-item-brand">${brand}</span>
-            <span class="checkout-item-title">${title} <span class="checkout-item-badge-rent">Rental</span></span>
-            <span class="checkout-item-unit-price">Baseline 3-day rental: ${fmt(baseRentalFee)}</span>
-            <div class="checkout-item-actions" style="margin-top:8px;">
-              <span style="font-size:0.75rem; color:#888;">Unique archival edition • Hand-inspected</span>
-            </div>
-          </div>
-          <span class="checkout-item-price" id="rental-item-live-price">${fmt(baseRentalFee)}</span>
-        </div>
-      `;
-    }
-
-    updatePaymentUI();
-    recalculateTotals();
+    return {
+      items: getActiveOrderItemsPayload(),
+      isRental: isRentalMode,
+      rentalStartDate: rentalDetails?.startDate || "",
+      rentalEndDate: rentalDetails?.endDate || "",
+      rental_details: rentalDetails,
+      first_name: firstName,
+      last_name: lastName,
+      customer_name: [firstName, lastName].filter(Boolean).join(" "),
+      email,
+      phone,
+      social_handle: (socialInp?.value || "").trim() || null,
+      fulfillment_method: state.fulfillmentMethod,
+      delivery_method: deliveryMethod,
+      shipping_service_code: isDelivery && !isWhiteGlove
+        ? state.selectedRate?.serviceCode || null
+        : null,
+      shipping_address: shippingAddress,
+      province: isDelivery ? provinceSelect?.value || "ON" : "ON",
+      postal_code: postalNorm ? formatPostal(postalNorm) : "",
+      payment_method: state.paymentMethod,
+      notes: (document.getElementById("checkout-notes")?.value || "").trim() || null,
+    };
   }
 
-  function renderStandardBagView() {
-    setupDeliveryOptionsForMode();
+  function getStableIdempotencyKey(payload) {
+    const signature = JSON.stringify({
+      items: payload.items,
+      fulfillment: payload.fulfillment_method,
+      service: payload.shipping_service_code,
+      postal: payload.postal_code,
+      email: payload.email,
+      total: state.pricing.grandTotal,
+    });
+    if (signature !== state.attemptSignature || !state.attemptIdempotencyKey) {
+      state.attemptSignature = signature;
+      state.attemptIdempotencyKey =
+        typeof crypto !== "undefined" && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `mcs-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+    return state.attemptIdempotencyKey;
+  }
 
-    if (rentalBanner) rentalBanner.style.display = "none";
-    if (rentalOptionsBox) rentalOptionsBox.style.display = "none";
-    if (rentalPurposeGroup) rentalPurposeGroup.style.display = "none";
+  async function sendOrderNotificationEmail(orderPayload, stage = "checkout") {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3500);
+      const res = await fetch("/api/send-order-email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          stage,
+          order: { ...orderPayload, stage },
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+      return await res.json();
+    } catch (_) {
+      return null;
+    }
+  }
 
-    const cart = getCart();
+  async function handleStripeConfirmation({
+    expressBillingDetails = null,
+    paymentFailedCallback = null,
+  } = {}) {
+    if (state.isSubmitting) return;
+    const isExpress = Boolean(expressBillingDetails);
 
-    if (cart.length === 0) {
-      emptyEl.style.display = "block";
-      layoutEl.style.display = "none";
-      syncGlobalCart(cart);
+    if (!validateForm({ allowMissingContactFromExpress: isExpress })) {
+      if (paymentFailedCallback) paymentFailedCallback({ reason: "invalid_shipping_address" });
       return;
     }
 
-    emptyEl.style.display = "none";
-    layoutEl.style.display = "grid";
-
-    const totalPieces = cart.reduce((s, i) => s + (Number(i.quantity) || 0), 0);
-
-    if (itemsCount) {
-      itemsCount.textContent = `${totalPieces} ${totalPieces === 1 ? "piece" : "pieces"}`;
+    if (!state.stripe || !state.elements) {
+      showFormAlert("Stripe payment form is not initialized.");
+      if (paymentFailedCallback) paymentFailedCallback({ reason: "fail" });
+      return;
     }
 
-    if (itemsList) {
-      itemsList.innerHTML = cart
-        .map((item) => {
-          const id = escapeHtml(item.id);
-          const brand = escapeHtml(item.brand || "");
-          const title = escapeHtml(item.title || "Archival piece");
-          const altText = escapeHtml(
-            [item.brand, item.title].filter(Boolean).join(" ") || "Archival piece"
-          );
-          const imgSrc = escapeHtml(sanitizeImageUrl(item.image));
-          const qty = Math.max(1, Number(item.quantity) || 1);
-          const unitPrice = Number(item.price) || 0;
-          const lineTotal = fmt(unitPrice * qty);
+    setLoadingState(true, "Securing payment…");
+    showFormAlert("");
 
-          return `
-            <div class="checkout-item" data-id="${id}">
-              <img
-                src="${imgSrc}"
-                alt="${altText}"
-                class="checkout-item-img"
-                loading="lazy"
-                onerror="this.onerror=null;this.src='img/Monreo.png';"
-              >
-              <div class="checkout-item-info">
-                ${brand ? `<span class="checkout-item-brand">${brand}</span>` : ""}
-                <span class="checkout-item-title">${title}</span>
-                <span class="checkout-item-unit-price">${fmt(unitPrice)} each</span>
-                <div class="checkout-item-actions">
-                  <div class="checkout-stepper">
-                    <button type="button" data-action="dec" data-id="${id}" aria-label="Decrease quantity">−</button>
-                    <span class="checkout-stepper-val">${qty}</span>
-                    <button type="button" data-action="inc" data-id="${id}" aria-label="Increase quantity">+</button>
-                  </div>
-                  <button type="button" class="checkout-item-remove-btn" data-action="remove" data-id="${id}">Remove</button>
-                </div>
-              </div>
-              <span class="checkout-item-price">${lineTotal}</span>
-            </div>
-          `;
-        })
-        .join("");
+    try {
+      const { error: submitError } = await state.elements.submit();
+      if (submitError) {
+        showFormAlert(submitError.message || "Please check your payment details.");
+        if (paymentFailedCallback) paymentFailedCallback({ reason: "fail" });
+        return;
+      }
+
+      const orderPayload = buildOrderRequestPayload(expressBillingDetails);
+      orderPayload.idempotency_key = getStableIdempotencyKey(orderPayload);
+
+      const intentRes = await fetch("/api/create-payment-intent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(orderPayload),
+      });
+      const intentData = await intentRes.json();
+
+      if (!intentRes.ok || !intentData.clientSecret) {
+        const msg = intentData.error || "Could not create payment intent.";
+        showFormAlert(msg);
+        if (paymentFailedCallback) paymentFailedCallback({ reason: "fail" });
+        return;
+      }
+
+      const returnUrl = `${window.location.origin}${window.location.pathname}${
+        isRentalMode
+          ? `?mode=rental&productId=${encodeURIComponent(rentalProductId || "")}`
+          : ""
+      }`;
+
+      const { error: confirmError, paymentIntent } =
+        await state.stripe.confirmPayment({
+          elements: state.elements,
+          clientSecret: intentData.clientSecret,
+          confirmParams: {
+            return_url: returnUrl,
+            receipt_email: orderPayload.email || undefined,
+          },
+          redirect: "if_required",
+        });
+
+      if (confirmError) {
+        showFormAlert(
+          confirmError.message || "Payment was declined. Please check your card details."
+        );
+        if (paymentFailedCallback) paymentFailedCallback({ reason: "fail" });
+        return;
+      }
+
+      if (paymentIntent && paymentIntent.id) {
+        await verifyAndFinalizePayment(paymentIntent.id);
+      }
+    } catch (err) {
+      showFormAlert(err.message || "An unexpected error occurred during payment.");
+      if (paymentFailedCallback) paymentFailedCallback({ reason: "fail" });
+    } finally {
+      setLoadingState(false);
     }
-
-    updatePaymentUI();
-    recalculateTotals();
-    syncGlobalCart(cart);
   }
 
-  function render() {
-    if (isRentalMode) {
-      renderRentalView();
+  async function verifyAndFinalizePayment(paymentIntentId) {
+    const confirmRes = await fetch("/api/confirm-payment", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ payment_intent_id: paymentIntentId }),
+    });
+    const confirmData = await confirmRes.json();
+    if (!confirmRes.ok || !confirmData.ok) {
+      throw new Error(confirmData.error || "Could not verify payment confirmation.");
+    }
+
+    if (confirmData.pending) {
+      showFormAlert(
+        "Your payment is currently processing. We will email your confirmation shortly."
+      );
+      return;
+    }
+
+    if (!isRentalMode) {
+      await clearCart();
+    }
+
+    showConfirmationScreen(confirmData.order);
+  }
+
+  async function handleCashOnDeliverySubmit() {
+    if (state.isSubmitting) return;
+    if (!validateForm()) return;
+
+    setLoadingState(true, "Confirming order…");
+    showFormAlert("");
+
+    try {
+      const orderPayload = buildOrderRequestPayload();
+      const res = await fetch("/api/orders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(orderPayload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showFormAlert(
+          data.error || "Could not validate your order. Please check your details."
+        );
+        return;
+      }
+
+      await sendOrderNotificationEmail(data.order, "checkout");
+      if (!isRentalMode) {
+        await clearCart();
+      }
+      showConfirmationScreen(data.order);
+    } catch (err) {
+      showFormAlert(err.message || "Could not submit your order.");
+    } finally {
+      setLoadingState(false);
+    }
+  }
+
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (state.paymentMethod === "cash_on_delivery") {
+      handleCashOnDeliverySubmit();
     } else {
-      renderStandardBagView();
+      handleStripeConfirmation();
     }
+  });
+
+  form.addEventListener("input", (e) => {
+    if (e.target.classList.contains("field-error")) {
+      e.target.classList.remove("field-error");
+      const container = e.target.closest(".checkout-field") || e.target.parentElement;
+      const msg = container?.querySelector(".field-error-msg");
+      if (msg) msg.remove();
+    }
+  });
+
+  // =========================================================================
+  // 8. STEP 6 — ORDER CONFIRMATION & TRACKING RENDERING
+  // =========================================================================
+  function renderConfirmationSummaryHtml(order) {
+    if (!order) return "";
+    const isPickup = order.fulfillment_method === "pickup";
+    const isCod =
+      order.payment_method === "cash_on_delivery" ||
+      order.payment_status === "cod_pending";
+
+    const paymentBadge = isCod
+      ? "Cash on Delivery (Pending Settlement)"
+      : "Paid via Stripe";
+
+    const shipmentStatusText = isPickup
+      ? "Ready / Scheduled for Showroom Pickup"
+      : order.tracking_number
+        ? order.tracking?.latestStatusText || "Dispatched via Canada Post"
+        : "Confirmed — Awaiting Studio Dispatch";
+
+    const addr = order.shipping_address || {};
+    const formattedAddr = [
+      addr.street,
+      addr.unit,
+      addr.city,
+      addr.province,
+      addr.postalCode,
+    ]
+      .filter(Boolean)
+      .join(", ");
+
+    const pickupLoc = order.pickup_location || state.config.showroom;
+    const itemsHtml = (order.items || [])
+      .map(
+        (it) => `
+        <div class="checkout-success-row">
+          <span class="checkout-success-row-label">
+            ${escapeHtml(it.brand ? `${it.brand} — ` : "")}${escapeHtml(it.title)}
+            ${it.selected_size ? ` (${escapeHtml(it.selected_size)})` : ""}
+            × ${Number(it.quantity) || 1}
+          </span>
+          <span class="checkout-success-row-value">${fmt((Number(it.price) || 0) * (Number(it.quantity) || 1))}</span>
+        </div>
+      `
+      )
+      .join("");
+
+    let trackingBlockHtml = "";
+    if (!isPickup) {
+      if (order.tracking_number) {
+        const eventsHtml =
+          Array.isArray(order.tracking?.events) && order.tracking.events.length > 0
+            ? `<ul class="tracking-events-list">${order.tracking.events
+                .slice(0, 5)
+                .map(
+                  (ev) =>
+                    `<li><span>${escapeHtml(ev.description)} ${ev.location ? `(${escapeHtml(ev.location)})` : ""}</span><span>${escapeHtml(ev.date)}</span></li>`
+                )
+                .join("")}</ul>`
+            : "";
+
+        trackingBlockHtml = `
+          <div class="checkout-success-row">
+            <span class="checkout-success-row-label">Canada Post Tracking</span>
+            <span class="checkout-success-row-value">
+              ${escapeHtml(order.tracking_number)}
+              ${
+                order.tracking_url
+                  ? `<br><a href="${escapeHtml(order.tracking_url)}" target="_blank" rel="noopener" class="checkout-tracking-link">Track on Canada Post ↗</a>`
+                  : ""
+              }
+            </span>
+          </div>
+          ${eventsHtml}
+        `;
+      } else {
+        trackingBlockHtml = `
+          <div class="checkout-success-row">
+            <span class="checkout-success-row-label">Shipment Tracking</span>
+            <span class="checkout-success-row-value">Pending dispatch — tracking number will appear once shipped by studio</span>
+          </div>
+        `;
+      }
+    }
+
+    return `
+      <div class="confirm-card">
+        <div class="confirm-card-title">Payment &amp; Customer</div>
+        <div class="checkout-success-row">
+          <span class="checkout-success-row-label">Order Number</span>
+          <span class="checkout-success-row-value">${escapeHtml(order.order_number || order.order_ref)}</span>
+        </div>
+        <div class="checkout-success-row">
+          <span class="checkout-success-row-label">Payment</span>
+          <span class="checkout-success-row-value"><span class="status-pill">${escapeHtml(paymentBadge)}</span></span>
+        </div>
+        <div class="checkout-success-row">
+          <span class="checkout-success-row-label">Client</span>
+          <span class="checkout-success-row-value">${escapeHtml(order.customer_name || "")}</span>
+        </div>
+        <div class="checkout-success-row">
+          <span class="checkout-success-row-label">Email</span>
+          <span class="checkout-success-row-value">${escapeHtml(order.email || "")}</span>
+        </div>
+      </div>
+
+      <div class="confirm-card">
+        <div class="confirm-card-title">${isPickup ? "Local Pickup Details" : "Delivery &amp; Shipping"}</div>
+        <div class="checkout-success-row">
+          <span class="checkout-success-row-label">Fulfillment</span>
+          <span class="checkout-success-row-value">${isPickup ? "Local Pickup (Showroom)" : "Delivery (Canada Post)"}</span>
+        </div>
+        <div class="checkout-success-row">
+          <span class="checkout-success-row-label">Status</span>
+          <span class="checkout-success-row-value">${escapeHtml(shipmentStatusText)}</span>
+        </div>
+        ${
+          isPickup
+            ? `
+          <div class="checkout-success-row">
+            <span class="checkout-success-row-label">Location</span>
+            <span class="checkout-success-row-value">
+              ${escapeHtml(pickupLoc.name)}<br>
+              ${escapeHtml(pickupLoc.address)}, ${escapeHtml(pickupLoc.city)}, ${escapeHtml(pickupLoc.province)} ${escapeHtml(pickupLoc.postalCode)}<br>
+              <em>${escapeHtml(pickupLoc.instructions)}</em>
+            </span>
+          </div>
+        `
+            : `
+          <div class="checkout-success-row">
+            <span class="checkout-success-row-label">Service</span>
+            <span class="checkout-success-row-value">${escapeHtml(order.shipping_service_name || "Canada Post")}</span>
+          </div>
+          ${
+            order.estimated_delivery
+              ? `<div class="checkout-success-row"><span class="checkout-success-row-label">Est. Delivery</span><span class="checkout-success-row-value">${escapeHtml(order.estimated_delivery)}</span></div>`
+              : ""
+          }
+          <div class="checkout-success-row">
+            <span class="checkout-success-row-label">Destination</span>
+            <span class="checkout-success-row-value">${escapeHtml(formattedAddr || order.branch_or_address || "")}</span>
+          </div>
+          ${trackingBlockHtml}
+        `
+        }
+      </div>
+
+      <div class="confirm-card full-width">
+        <div class="confirm-card-title">Order Summary</div>
+        ${itemsHtml}
+        <div class="checkout-success-row" style="margin-top:8px;border-top:1px solid #E8E5DF;padding-top:10px;">
+          <span class="checkout-success-row-label">Subtotal</span>
+          <span class="checkout-success-row-value">${fmt(order.subtotal_amount)}</span>
+        </div>
+        <div class="checkout-success-row">
+          <span class="checkout-success-row-label">Shipping</span>
+          <span class="checkout-success-row-value">${Number(order.shipping_fee) > 0 ? fmt(order.shipping_fee) : "Complimentary (CA$0.00)"}</span>
+        </div>
+        <div class="checkout-success-row">
+          <span class="checkout-success-row-label">Tax (${escapeHtml(order.tax_label || "CAD Tax")})</span>
+          <span class="checkout-success-row-value">${fmt(order.tax_amount)}</span>
+        </div>
+        <div class="checkout-success-row" style="font-weight:600;border-top:1px solid #111;margin-top:6px;padding-top:10px;">
+          <span class="checkout-success-row-label" style="color:#111;">Total (CAD)</span>
+          <span class="checkout-success-row-value">${fmt(order.total_amount)}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function showConfirmationScreen(order) {
+    layoutEl.style.display = "none";
+    emptyEl.style.display = "none";
+    if (rentalBanner) rentalBanner.style.display = "none";
+    const pageHeader = document.querySelector(".checkout-page-header");
+    if (pageHeader) pageHeader.style.display = "none";
+
+    const orderNumEl = document.getElementById("checkout-order-number");
+    if (orderNumEl) {
+      orderNumEl.textContent = `#${order?.order_number || order?.order_ref || "CONFIRMED"}`;
+    }
+
+    const kicker = document.getElementById("checkout-success-kicker");
+    const title = document.getElementById("checkout-success-title");
+    const text = document.getElementById("checkout-success-text");
+    const isCod =
+      order?.payment_method === "cash_on_delivery" ||
+      order?.payment_status === "cod_pending";
+    const isPickup = order?.fulfillment_method === "pickup";
+
+    if (kicker) {
+      kicker.textContent = order?.isRental
+        ? "RENTAL RESERVATION CONFIRMED"
+        : isCod
+          ? "ORDER CONFIRMED — CASH ON DELIVERY"
+          : "PAYMENT & ORDER CONFIRMED";
+    }
+    if (title) {
+      title.textContent = order?.isRental ? "Reservation Confirmed" : "Thank You";
+    }
+    if (text) {
+      text.textContent = isPickup
+        ? "Your order is confirmed for Local Pickup at Monroe Studio Showroom (Queen St W, Toronto, ON). Our studio team will reach out to coordinate your appointment window."
+        : "Your payment is confirmed and your order has been received. Canada Post tracking details will appear here and via email once our studio dispatches your parcel.";
+    }
+
+    const summaryEl = document.getElementById("checkout-success-summary");
+    if (summaryEl) {
+      summaryEl.innerHTML = renderConfirmationSummaryHtml(order);
+    }
+
+    successEl.style.display = "block";
+    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
   // =========================================================================
-  // 6. QUANTITY / REMOVAL ACTIONS (SHOPPING BAG)
+  // 9. ORDER TRACKING LOOKUP PANEL
   // =========================================================================
+  if (lookupToggleBtn && lookupPanel) {
+    lookupToggleBtn.addEventListener("click", () => {
+      const visible = lookupPanel.style.display !== "none";
+      lookupPanel.style.display = visible ? "none" : "block";
+    });
+  }
+  if (lookupCloseBtn && lookupPanel) {
+    lookupCloseBtn.addEventListener("click", () => {
+      lookupPanel.style.display = "none";
+    });
+  }
+  if (lookupForm) {
+    lookupForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const orderNum = (
+        document.getElementById("lookup-order-number")?.value || ""
+      ).trim();
+      const email = (document.getElementById("lookup-email")?.value || "").trim();
+      if (!orderNum || !email || !lookupResultEl) return;
 
+      lookupResultEl.style.display = "block";
+      lookupResultEl.innerHTML =
+        '<div class="rates-empty-state">Checking order status…</div>';
+
+      try {
+        const res = await fetch(
+          `/api/orders/lookup?orderNumber=${encodeURIComponent(orderNum)}&email=${encodeURIComponent(email)}`
+        );
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          lookupResultEl.innerHTML = `<div class="rates-error-state">${escapeHtml(data.error || "Order not found.")}</div>`;
+          return;
+        }
+        lookupResultEl.innerHTML = `<div class="checkout-confirmation-grid">${renderConfirmationSummaryHtml(data.order)}</div>`;
+      } catch (err) {
+        lookupResultEl.innerHTML =
+          '<div class="rates-error-state">Could not retrieve order status right now.</div>';
+      }
+    });
+  }
+
+  // =========================================================================
+  // 10. VIEW RENDERING (STANDARD BAG VS ARCHIVE RENTAL)
+  // =========================================================================
   async function updateQuantity(id, delta) {
     if (typeof window.updateCartItemQtyInSupabase === "function") {
       await window.updateCartItemQtyInSupabase(id, delta);
@@ -861,592 +1715,231 @@
     render();
   }
 
-  if (itemsList) {
-    itemsList.addEventListener("click", (e) => {
+  if (itemsListEl) {
+    itemsListEl.addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-action]");
       if (!btn) return;
-
       const action = btn.getAttribute("data-action");
       const id = btn.getAttribute("data-id");
       if (!id) return;
-
       if (action === "dec") updateQuantity(id, -1);
       else if (action === "inc") updateQuantity(id, 1);
       else if (action === "remove") removeItem(id);
     });
   }
 
-  // =========================================================================
-  // 7. FORM VALIDATION
-  // =========================================================================
+  async function renderRentalView() {
+    initRentalDatePickers();
 
-  function showFormAlert(message) {
-    let alertEl = document.getElementById("checkout-submit-alert");
-    if (!message) {
-      if (alertEl) alertEl.remove();
+    const pageKicker = document.getElementById("checkout-kicker");
+    const pageTitle = document.getElementById("checkout-title");
+    const crumbParent = document.getElementById("checkout-crumb-parent");
+    const crumbActive = document.getElementById("checkout-crumb-active");
+    const sectionTitle = document.getElementById("checkout-section-title");
+    const notesLabel = document.getElementById("checkout-notes-label");
+    const modifyBagLink = document.getElementById("modify-bag-link");
+
+    if (pageKicker) pageKicker.textContent = "ARCHIVE RENTAL — MONROE STUDIO";
+    if (pageTitle) pageTitle.textContent = "Rental Reservation";
+    if (crumbParent) {
+      crumbParent.textContent = "Archive Rental";
+      crumbParent.href = "rental.html";
+    }
+    if (crumbActive) crumbActive.textContent = "Rental Booking";
+    if (sectionTitle) sectionTitle.textContent = "Archival Piece";
+    if (notesLabel) {
+      notesLabel.innerHTML =
+        'Rental Notes, Height/Measurements &amp; Event Details <span class="opt-label">(Optional)</span>';
+    }
+    if (modifyBagLink) {
+      modifyBagLink.textContent = "← Browse more archive rental pieces";
+      modifyBagLink.href = "rental.html";
+    }
+
+    if (rentalBanner) rentalBanner.style.display = "flex";
+    if (rentalOptionsBox) rentalOptionsBox.style.display = "block";
+    if (rentalPurposeGroup) rentalPurposeGroup.style.display = "flex";
+    if (rentalDeliveryBar) rentalDeliveryBar.style.display = "block";
+
+    state.rentalPiece = await resolveRentalProduct(rentalProductId);
+    if (!state.rentalPiece) {
+      emptyEl.style.display = "block";
+      layoutEl.style.display = "none";
       return;
     }
-    if (!alertEl) {
-      alertEl = document.createElement("div");
-      alertEl.id = "checkout-submit-alert";
-      alertEl.setAttribute("role", "alert");
-      submitBtn.parentElement.insertBefore(alertEl, submitBtn);
-    }
-    alertEl.textContent = message;
-    alertEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  }
 
-  function clearErrors() {
-    showFormAlert("");
-    form.querySelectorAll(".field-error").forEach((el) => el.classList.remove("field-error"));
-    form.querySelectorAll(".field-error-msg").forEach((el) => el.remove());
-  }
-
-  function showFieldError(input, msg) {
-    if (!input) return;
-    input.classList.add("field-error");
-    const span = document.createElement("span");
-    span.className = "field-error-msg";
-    span.textContent = msg;
-    input.parentElement.appendChild(span);
-  }
-
-  function isValidPhone(rawPhone) {
-    if (!rawPhone) return false;
-    const digitsOnly = rawPhone.replace(/\D/g, "");
-    return digitsOnly.length >= 10 && digitsOnly.length <= 15;
-  }
-
-  function isValidCanadianPostal(rawPostal) {
-    if (!rawPostal) return false;
-    const cleaned = rawPostal.trim().toUpperCase().replace(/\s+/g, "");
-    return /^[ABCEGHJKLMNPRSTVXY]\d[ABCEGHJKLMNPRSTVXY]\d[ABCEGHJKLMNPRSTVXY]\d$/.test(cleaned);
-  }
-
-  function isValidEmail(rawEmail) {
-    if (!rawEmail) return false;
-    return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(rawEmail.trim());
-  }
-
-  function validate() {
-    clearErrors();
-    let ok = true;
-    let firstInvalid = null;
-
-    const nameInput    = document.getElementById("checkout-name");
-    const phoneInput   = document.getElementById("checkout-phone");
-    const emailInput   = document.getElementById("checkout-email");
-    const addressInp   = document.getElementById("checkout-address");
-    const cityInp      = document.getElementById("checkout-city");
-    const postalInp    = document.getElementById("checkout-postal");
-    const deliveryType = deliverySelect ? deliverySelect.value : "canada_post_expedited";
-
-    if (isRentalMode) {
-      const sVal = rentalStartDateInp?.value;
-      const eVal = rentalEndDateInp?.value;
-      const dStart = parseLocalDate(sVal);
-      const dEnd = parseLocalDate(eVal);
-
-      if (!dStart) {
-        showFieldError(rentalStartDateInp, "Please select rental start date");
-        if (!firstInvalid) firstInvalid = rentalStartDateInp;
-        ok = false;
-      }
-      if (!dEnd) {
-        showFieldError(rentalEndDateInp, "Please select rental return date");
-        if (!firstInvalid) firstInvalid = rentalEndDateInp;
-        ok = false;
-      } else if (dStart && dEnd < dStart) {
-        showFieldError(rentalEndDateInp, "Return date must be on or after start date");
-        if (!firstInvalid) firstInvalid = rentalEndDateInp;
-        ok = false;
-      }
-    }
-
-    if (nameInput) {
-      const nameVal = nameInput.value.trim();
-      if (!nameVal || nameVal.length < 2) {
-        showFieldError(nameInput, "Please enter your full name");
-        if (!firstInvalid) firstInvalid = nameInput;
-        ok = false;
-      }
-    }
-
-    const phoneVal = phoneInput ? phoneInput.value.trim() : "";
-    if (!phoneVal) {
-      showFieldError(phoneInput, "Please provide a contact phone number");
-      if (!firstInvalid) firstInvalid = phoneInput;
-      ok = false;
-    } else if (!isValidPhone(phoneVal)) {
-      showFieldError(phoneInput, "Please enter a valid phone number (e.g. +1 416 555 0192)");
-      if (!firstInvalid) firstInvalid = phoneInput;
-      ok = false;
-    }
-
-    const emailVal = emailInput ? emailInput.value.trim() : "";
-    if (!emailVal || !isValidEmail(emailVal)) {
-      showFieldError(emailInput, "Please provide a valid email address for order confirmation");
-      if (!firstInvalid) firstInvalid = emailInput;
-      ok = false;
-    }
-
-    const isShowroom = deliveryType === "showroom_pickup" || deliveryType === "showroom_fitting";
-    if (!isShowroom && addressInp && cityInp && postalInp) {
-      const addressVal = addressInp.value.trim();
-      if (!addressVal || addressVal.length < 3) {
-        showFieldError(addressInp, "Please enter a complete street address");
-        if (!firstInvalid) firstInvalid = addressInp;
-        ok = false;
-      }
-
-      const cityVal = cityInp.value.trim();
-      if (!cityVal || cityVal.length < 2) {
-        showFieldError(cityInp, "Please enter your city");
-        if (!firstInvalid) firstInvalid = cityInp;
-        ok = false;
-      }
-
-      const postalVal = postalInp.value.trim();
-      if (!postalVal) {
-        showFieldError(postalInp, "Please enter your postal code");
-        if (!firstInvalid) firstInvalid = postalInp;
-        ok = false;
-      } else if (deliveryType !== "international" && !isValidCanadianPostal(postalVal)) {
-        showFieldError(postalInp, "Please check the Canadian postal code format (e.g. M5V 2Z3)");
-        if (!firstInvalid) firstInvalid = postalInp;
-        ok = false;
-      }
-    }
-
-    if (firstInvalid) {
-      firstInvalid.focus();
-    }
-
-    return ok;
-  }
-
-  form.addEventListener("input", (e) => {
-    if (e.target.classList.contains("field-error")) {
-      e.target.classList.remove("field-error");
-      const msg = e.target.parentElement.querySelector(".field-error-msg");
-      if (msg) msg.remove();
-    }
-  });
-
-  // =========================================================================
-  // 8. ORDER REFERENCE & UI STATE
-  // =========================================================================
-
-  function generateOrderReference(prefix = "MCS-CA") {
-    const now = new Date();
-    const datePart =
-      String(now.getFullYear()).slice(-2) +
-      String(now.getMonth() + 1).padStart(2, "0") +
-      String(now.getDate()).padStart(2, "0");
-    const rand = String(Math.floor(1000 + Math.random() * 9000));
-    return `${prefix}-${datePart}-${rand}`;
-  }
-
-  function setLoadingState(loading, label = "Processing order…") {
-    const btnText = submitBtn.querySelector(".btn-text");
-    const btnLoad = submitBtn.querySelector(".btn-loading");
-    if (btnText) btnText.style.display = loading ? "none" : "inline";
-    if (btnLoad) {
-      btnLoad.style.display = loading ? "inline-flex" : "none";
-      const labelNode = btnLoad.lastChild;
-      if (labelNode && label) {
-        labelNode.textContent = ` ${label}`;
-      }
-    }
-    submitBtn.disabled = loading;
-  }
-
-  function showSuccessScreen(confirmedLabel, options = {}) {
-    const { isRental = false, isCod = false, order = null } = options;
-
-    layoutEl.style.display = "none";
     emptyEl.style.display = "none";
-    if (rentalBanner) rentalBanner.style.display = "none";
-    const pageHeader = document.querySelector(".checkout-page-header");
-    if (pageHeader) pageHeader.style.display = "none";
-    if (orderNumEl) orderNumEl.textContent = confirmedLabel;
+    layoutEl.style.display = "grid";
 
-    const successKicker = document.getElementById("checkout-success-kicker") || successEl.querySelector(".page-kicker");
-    const successTitle = document.getElementById("checkout-success-title") || successEl.querySelector(".checkout-success-title");
-    const successLead = document.getElementById("checkout-success-lead-text");
-    const successText = document.getElementById("checkout-success-text") || successEl.querySelector(".checkout-success-text");
-
-    if (isRental) {
-      if (successKicker) successKicker.textContent = "RENTAL RESERVATION RECEIVED";
-      if (successTitle) successTitle.textContent = "Reservation Confirmed";
-      if (successLead) successLead.textContent = "Your archive rental request";
-      if (successText) {
-        successText.textContent = isCod
-          ? "Your rental reservation (Cash on Delivery) has been confirmed. Our studio concierge will contact you shortly to arrange your fitting and cash payment at handover."
-          : "A confirmation email and notification have been dispatched. Our studio concierge will contact you shortly to coordinate your private fitting and dispatch schedule.";
-      }
-    } else if (isCod) {
-      if (successKicker) successKicker.textContent = "ORDER CONFIRMED — CASH ON DELIVERY";
-      if (successTitle) successTitle.textContent = "Thank You";
-      if (successText) {
-        successText.textContent = "Your archival order has been confirmed for Cash on Delivery. Our studio concierge will contact you shortly to confirm delivery timing and cash payment details.";
-      }
-    }
-
-    const summaryEl = document.getElementById("checkout-success-summary");
-    if (summaryEl && order) {
-      const shippingFeeVal = Number(order.shipping_fee ?? 0);
-      const shippingText = shippingFeeVal > 0 ? fmt(shippingFeeVal) : "Complimentary";
-      const branchName = order.canada_post_office_name || "";
-      const trackingNum = order.tracking_number || "";
-      const trackingUrl = order.tracking_url || "";
-      const totalVal = Number(order.total_amount ?? 0);
-
-      const rows = [
-        `<div class="checkout-success-row"><span class="checkout-success-row-label">Order Number</span><span class="checkout-success-row-value">${escapeHtml(order.order_ref || confirmedLabel)}</span></div>`,
-        `<div class="checkout-success-row"><span class="checkout-success-row-label">Shipping Fee</span><span class="checkout-success-row-value">${escapeHtml(shippingText)}</span></div>`,
-      ];
-
-      if (branchName) {
-        rows.push(
-          `<div class="checkout-success-row"><span class="checkout-success-row-label">Canada Post Branch</span><span class="checkout-success-row-value">${escapeHtml(branchName)}</span></div>`
-        );
-      } else if (order.branch_or_address) {
-        rows.push(
-          `<div class="checkout-success-row"><span class="checkout-success-row-label">Delivery Address</span><span class="checkout-success-row-value">${escapeHtml(order.branch_or_address)}</span></div>`
-        );
-      }
-
-      if (trackingNum) {
-        const trackLinkHtml = trackingUrl
-          ? `<br><a href="${escapeHtml(trackingUrl)}" target="_blank" rel="noopener" class="checkout-tracking-link">Track on Canada Post ↗</a>`
-          : "";
-        rows.push(
-          `<div class="checkout-success-row"><span class="checkout-success-row-label">Tracking Number</span><span class="checkout-success-row-value">${escapeHtml(trackingNum)}${trackLinkHtml}</span></div>`
-        );
-      }
-
-      if (totalVal > 0) {
-        rows.push(
-          `<div class="checkout-success-row" style="border-top:1px solid #e6e2da;margin-top:6px;padding-top:10px;font-weight:600;"><span class="checkout-success-row-label" style="color:#111;">Total (CAD)</span><span class="checkout-success-row-value">${fmt(totalVal)}</span></div>`
-        );
-      }
-
-      summaryEl.innerHTML = `<div class="checkout-success-summary-title">Dispatch & Shipping Details</div>${rows.join("")}`;
-      summaryEl.style.display = "block";
-    }
-
-    successEl.style.display = "block";
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-
-  // =========================================================================
-  // 9. DISPATCH GMAIL EMAIL NOTIFICATION
-  // =========================================================================
-
-  async function sendOrderNotificationEmail(orderPayload, stage = "checkout") {
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 3500);
-    const res = await fetch(BACKEND_EMAIL_ENDPOINT, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        stage,
-        order: Object.assign({}, orderPayload, { stage }),
-      }),
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
-    return await res.json();
-  } catch (err) {
-    console.warn("Could not dispatch email notification:", err);
-    return null;
-  }
-}
-
-  // =========================================================================
-  // 10. STRIPE CHECKOUT API
-  // =========================================================================
-
-  async function createStripeSession(orderPayload, orderRef) {
-    const origin = window.location.origin;
-    const pathname = window.location.pathname.replace(/[^/]*$/, "");
-    const baseUrl = `${origin}${pathname}`;
-
-    const res = await fetch(BACKEND_STRIPE_ENDPOINT, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        items: orderPayload.items.map((i) => ({ id: i.id, quantity: i.quantity || 1 })),
-        isRental: Boolean(orderPayload.isRental),
-        rentalStartDate: orderPayload.rental_details?.startDate || "",
-        rentalEndDate: orderPayload.rental_details?.endDate || "",
-        delivery_method: orderPayload.delivery_method || "",
-        province: orderPayload.province || "ON",
-        postal_code: orderPayload.postal_code || "",
-        customer_email: orderPayload.email,
-        order_ref: orderRef,
-        currency: "cad",
-        metadata: {
-          order_ref: orderRef,
-          customer_name: orderPayload.customer_name || "",
-          phone: orderPayload.phone || "",
-          is_rental: String(Boolean(orderPayload.isRental)),
-          delivery_method: orderPayload.delivery_method || ""
-        },
-        success_url: `${baseUrl}checkout.html?stripe_status=success&ref=${encodeURIComponent(orderRef)}`,
-        cancel_url: `${baseUrl}checkout.html?stripe_status=cancelled&ref=${encodeURIComponent(orderRef)}`
-      })
-    });
-
-    const data = await res.json();
-    if (!res.ok || !data.url) {
-      throw new Error(data.error || "Could not initiate Stripe Checkout session.");
-    }
-
-    return data.url;
-  }
-
-  // =========================================================================
-  // 11. ORDER SUBMISSION
-  // =========================================================================
-
-  async function submitOrder() {
-    if (isSubmitting) return;
-    if (!validate()) return;
-
-    let itemsForOrder = [];
-    let subtotalAmount = 0;
-    let rentalData = null;
-
-    if (isRentalMode) {
-      if (!rentalPiece) {
-        showFormAlert("Rental item could not be loaded. Please return to archive lookbook.");
-        return;
-      }
-      const pricing = getRentalPricing(rentalPiece);
-      subtotalAmount = pricing.total;
-
-      const startDateVal = rentalStartDateInp?.value || "";
-      const endDateVal = rentalEndDateInp?.value || "";
-      const purposeVal = rentalPurposeSelect?.value || "Editorial / Photoshoot";
-
-      rentalData = {
-        startDate: startDateVal,
-        endDate: endDateVal,
-        days: pricing.days,
-        purpose: purposeVal,
-        depositAmount: 250
-      };
-
-      itemsForOrder = [
-        {
-          id: rentalPiece.id,
-          brand: rentalPiece.brand || "Monroe Archive",
-          title: `[Archive Rental — ${pricing.days} Days] ${rentalPiece.title || "Archival piece"}`,
-          price: pricing.total,
-          quantity: 1,
-          image: sanitizeImageUrl((rentalPiece.images && rentalPiece.images[0]) || "img/Monreo.png")
-        }
-      ];
-    } else {
-      const cart = await loadCart();
-      if (cart.length === 0) {
-        render();
-        return;
-      }
-      subtotalAmount = cart.reduce(
-        (s, i) => s + (Number(i.price) || 0) * (Number(i.quantity) || 0),
-        0
-      );
-      itemsForOrder = cart.map((i) => ({
-        id: i.id,
-        brand: i.brand || "",
-        title: i.title || "",
-        price: Number(i.price) || 0,
-        quantity: Math.max(1, Number(i.quantity) || 1),
-        image: sanitizeImageUrl(i.image)
-      }));
-    }
-
-    const name           = (document.getElementById("checkout-name")?.value || "").trim().slice(0, 120);
-    const phone          = (document.getElementById("checkout-phone")?.value || "").trim().slice(0, 30);
-    const email          = (document.getElementById("checkout-email")?.value || "").trim().slice(0, 160);
-    const socialHandle   = (document.getElementById("checkout-social")?.value || "").trim().slice(0, 100);
-    const deliveryMethod = deliverySelect?.value || (isRentalMode ? "showroom_fitting" : "canada_post_expedited");
-    const shippingFee    = getShippingFee(deliveryMethod);
-    const address        = (document.getElementById("checkout-address")?.value || "").trim().slice(0, 240);
-    const city           = (document.getElementById("checkout-city")?.value || "").trim().slice(0, 100);
-    const province       = provinceSelect?.value || "ON";
-    const tax            = getCanadianTax(province, subtotalAmount + shippingFee);
-    const grandTotal     = Math.round((subtotalAmount + shippingFee + tax.amount) * 100) / 100;
-    const postalCode     = (document.getElementById("checkout-postal")?.value || "").trim().toUpperCase().slice(0, 16);
-    const paymentMethod  = paymentSelect ? paymentSelect.value : "stripe";
-    const notes          = (document.getElementById("checkout-notes")?.value || "").trim().slice(0, 500);
-
-    const orderRef = generateOrderReference(isRentalMode ? "MCS-RENT" : "MCS-CA");
-    const useStripe = isStripePayment(paymentMethod);
-    const cod = isCashOnDelivery(paymentMethod);
-
-    const fullShippingAddress = [
-      address,
-      city,
-      province,
-      postalCode,
-      "Canada"
-    ]
-      .filter(Boolean)
-      .join(", ");
-
-    const combinedNotes = [
-      `Ref: ${orderRef}`,
-      isRentalMode ? `[RENTAL: ${rentalData.startDate} to ${rentalData.endDate} (${rentalData.days} days) | Purpose: ${rentalData.purpose}]` : null,
-      `Delivery: ${deliveryMethod}`,
-      cod ? "Payment: Cash on Delivery" : null,
-      shippingFee > 0 ? `Shipping: CA$${shippingFee}` : null,
-      notes
-    ]
-      .filter(Boolean)
-      .join(" | ");
-
-    const orderPayload = {
-      order_ref: orderRef,
-      customer_name: name || null,
-      phone: phone,
-      email: email || null,
-      social_handle: socialHandle || null,
-      delivery_method: deliveryMethod,
-      shipping_fee: shippingFee,
-      tax_amount: tax.amount,
-      tax_label: tax.label,
-      province: tax.province,
-      city: city || null,
-      postal_code: postalCode || null,
-      branch_or_address: fullShippingAddress || null,
-      canada_post_office_id: selectedCanadaPostOffice ? selectedCanadaPostOffice.id : null,
-      canada_post_office_name: selectedCanadaPostOffice ? selectedCanadaPostOffice.name : null,
-      payment_method: paymentMethod,
-      notes: combinedNotes || null,
-      items: itemsForOrder,
-      subtotal_amount: subtotalAmount,
-      total_amount: grandTotal,
-      currency: "CAD",
-      status: useStripe ? "pending_payment" : (cod ? "confirmed_cod" : "confirmed"),
-      isRental: isRentalMode,
-      type: isRentalMode ? "rental" : "purchase",
-      rental_details: rentalData
-    };
-
-    isSubmitting = true;
-    setLoadingState(
-      true,
-      useStripe
-        ? "Connecting to Stripe…"
-        : (isRentalMode ? "Confirming reservation…" : "Confirming order…")
+    if (itemsCountEl) itemsCountEl.textContent = "1 archival piece";
+    const imgSrc = escapeHtml(
+      sanitizeImageUrl(
+        (state.rentalPiece.images && state.rentalPiece.images[0]) ||
+          "img/Monreo.png"
+      )
     );
+    const brand = escapeHtml(state.rentalPiece.brand || "Monroe Archive");
+    const title = escapeHtml(state.rentalPiece.title || "Archival piece");
+    const size = state.rentalPiece.details?.size
+      ? escapeHtml(state.rentalPiece.details.size)
+      : "";
+    const baseRentalFee =
+      state.rentalPiece.rentalPrice ||
+      Math.max(120, Math.round((Number(state.rentalPiece.price) || 400) * 0.25));
 
-    try {
-      const orderApiRes = await fetch("/api/orders", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(orderPayload)
-      });
-      const orderApiData = await orderApiRes.json();
-      if (!orderApiRes.ok) {
-        showFormAlert(orderApiData.error || "Could not validate order availability. Please review your selections.");
-        return;
-      }
+    if (itemsListEl) {
+      itemsListEl.innerHTML = `
+        <div class="checkout-item" data-id="${escapeHtml(state.rentalPiece.id)}">
+          <img src="${imgSrc}" alt="${brand} ${title}" class="checkout-item-img" loading="lazy" onerror="this.onerror=null;this.src='img/Monreo.png';">
+          <div class="checkout-item-info">
+            <span class="checkout-item-brand">${brand}</span>
+            <span class="checkout-item-title">${title} <span class="checkout-item-badge-rent">Rental</span></span>
+            ${size ? `<span class="checkout-item-size">Size: ${size}</span>` : ""}
+            <span class="checkout-item-unit-price">3-Day baseline: ${fmt(baseRentalFee)}</span>
+          </div>
+          <span class="checkout-item-price" id="rental-item-live-price">${fmt(baseRentalFee)}</span>
+        </div>
+      `;
+    }
 
-      const verifiedOrder = orderApiData.order || orderPayload;
-      await sendOrderNotificationEmail(verifiedOrder);
-      savePendingOrder({ ref: orderRef, payload: verifiedOrder });
+    // Default rental mode to Local Pickup (showroom fitting) while keeping Delivery selectable
+    setFulfillmentMethod("pickup");
+    if (!state.stripe) {
+      initStripeElements(state.pricing.grandTotal);
+    }
+  }
 
-      // Only redirect to Stripe if Stripe was explicitly selected
-      if (useStripe && !cod) {
-        try {
-          const checkoutUrl = await createStripeSession(orderPayload, orderRef);
-          savePendingOrder({ ref: orderRef, payload: verifiedOrder });
-          if (!isRentalMode) {
-            await clearCart();
-          }
-          window.location.href = checkoutUrl;
-          return;
-        } catch (stripeErr) {
-          console.error("Stripe error:", stripeErr);
-          showFormAlert(
-            `Stripe Checkout could not be opened (${stripeErr.message}). Your order details (${orderRef}) have been preserved — our studio concierge will contact you via email (${email}) or phone (${phone}) to arrange secure payment.`
-          );
-          savePendingOrder({ ref: orderRef, payload: verifiedOrder });
-          return;
-        }
-      }
+  function renderStandardBagView() {
+    if (rentalBanner) rentalBanner.style.display = "none";
+    if (rentalOptionsBox) rentalOptionsBox.style.display = "none";
+    if (rentalPurposeGroup) rentalPurposeGroup.style.display = "none";
+    if (rentalDeliveryBar) rentalDeliveryBar.style.display = "none";
 
-      // Cash on Delivery / non-Stripe direct confirmation (no Stripe redirect)
-      if (!isRentalMode) {
-        await clearCart();
-      }
-      if (window.history && window.history.replaceState) {
-        const cleanUrl = isRentalMode
-          ? `${window.location.pathname}?mode=rental${rentalProductId ? `&productId=${encodeURIComponent(rentalProductId)}` : ""}`
-          : window.location.pathname;
-        window.history.replaceState({}, document.title, cleanUrl);
-      }
-      showSuccessScreen(`#${orderRef}`, { isRental: isRentalMode, isCod: cod, order: verifiedOrder });
-    } catch (err) {
-      console.error("Submission error:", err);
-      savePendingOrder({ ref: orderRef, payload: orderPayload });
-      showFormAlert(
-        `An unexpected error occurred (${orderRef}). Your details were saved — please reach out to @monroecloset.studio or info@monroecloset.studio.`
-      );
-    } finally {
-      isSubmitting = false;
-      setLoadingState(false);
+    const cart = state.cart;
+    if (cart.length === 0) {
+      emptyEl.style.display = "block";
+      layoutEl.style.display = "none";
+      syncGlobalCart(cart);
+      return;
+    }
+
+    emptyEl.style.display = "none";
+    layoutEl.style.display = "grid";
+
+    const totalPieces = cart.reduce((s, i) => s + (Number(i.quantity) || 0), 0);
+    if (itemsCountEl) {
+      itemsCountEl.textContent = `${totalPieces} ${totalPieces === 1 ? "piece" : "pieces"}`;
+    }
+
+    if (itemsListEl) {
+      itemsListEl.innerHTML = cart
+        .map((item) => {
+          const id = escapeHtml(item.id);
+          const brand = escapeHtml(item.brand || "");
+          const title = escapeHtml(item.title || "Archival piece");
+          const imgSrc = escapeHtml(sanitizeImageUrl(item.image));
+          const size = item.selected_size || getLiveProductSize(item.id);
+          const qty = Math.max(1, Number(item.quantity) || 1);
+          const unitPrice = Number(item.price) || 0;
+
+          return `
+            <div class="checkout-item" data-id="${id}">
+              <img src="${imgSrc}" alt="${brand} ${title}" class="checkout-item-img" loading="lazy" onerror="this.onerror=null;this.src='img/Monreo.png';">
+              <div class="checkout-item-info">
+                ${brand ? `<span class="checkout-item-brand">${brand}</span>` : ""}
+                <span class="checkout-item-title">${title}</span>
+                ${size ? `<span class="checkout-item-size">Size: ${escapeHtml(size)}</span>` : ""}
+                <span class="checkout-item-unit-price">${fmt(unitPrice)} each</span>
+                <div class="checkout-item-actions">
+                  <div class="checkout-stepper">
+                    <button type="button" data-action="dec" data-id="${id}" aria-label="Decrease quantity">−</button>
+                    <span class="checkout-stepper-val">${qty}</span>
+                    <button type="button" data-action="inc" data-id="${id}" aria-label="Increase quantity">+</button>
+                  </div>
+                  <button type="button" class="checkout-item-remove-btn" data-action="remove" data-id="${id}">Remove</button>
+                </div>
+              </div>
+              <span class="checkout-item-price">${fmt(unitPrice * qty)}</span>
+            </div>
+          `;
+        })
+        .join("");
+    }
+
+    setFulfillmentMethod(state.fulfillmentMethod);
+    if (!state.stripe) {
+      initStripeElements(state.pricing.grandTotal);
+    }
+  }
+
+  function render() {
+    if (isRentalMode) {
+      renderRentalView();
+    } else {
+      renderStandardBagView();
     }
   }
 
   // =========================================================================
-  // 12. STRIPE RETURN HANDLER
+  // 11. INITIALIZATION & STRIPE 3DS RETURN HANDLING
   // =========================================================================
-
-  async function handleStripeReturn() {
-    const stripeStatus = urlParams.get("stripe_status");
-    const ref = urlParams.get("ref");
-
-    if (stripeStatus === "success") {
-      await clearCart();
-      const saved = getLatestPendingOrder(ref);
-      if (saved && saved.payload) {
-        const confirmedPayload = Object.assign({}, saved.payload, {
-          status: "paid_stripe",
-          stage: "pay",
-          notes: `${saved.payload.notes || ""} | Stripe Payment Confirmed`
-        });
-        await sendOrderNotificationEmail(confirmedPayload, "pay");
+  async function loadCheckoutConfig() {
+    try {
+      const res = await fetch("/api/checkout/config");
+      if (res.ok) {
+        const cfg = await res.json();
+        state.config = { ...state.config, ...cfg };
       }
-      showSuccessScreen(ref ? `#${ref}` : "CONFIRMED", {
-        isRental: isRentalMode || Boolean(ref && ref.includes("RENT")),
-        isCod: false,
-        order: saved && saved.payload ? saved.payload : null,
-      });
-      return true;
+    } catch (_) {}
+
+    if (pickupDetailsEl && state.config.showroom) {
+      const s = state.config.showroom;
+      pickupDetailsEl.innerHTML = `
+        <strong>${escapeHtml(s.name)}</strong><br>
+        ${escapeHtml(s.address)}, ${escapeHtml(s.city)}, ${escapeHtml(s.province)}<br>
+        ${escapeHtml(s.postalCode)}<br>
+        <span class="pickup-note">${escapeHtml(s.instructions)}</span>
+      `;
     }
 
-    if (stripeStatus === "cancelled") {
-      render();
-      showFormAlert(
-        "Stripe payment was cancelled. Your selections have been preserved — you can try again or select Cash on Delivery."
-      );
-      return true;
+    if (!state.config.addressCompleteConfigured) {
+      if (autocompleteStatusTag) {
+        autocompleteStatusTag.textContent = "Manual Entry";
+      }
+      if (autocompleteHelperNote) {
+        autocompleteHelperNote.textContent =
+          "Enter your Canadian street address below. AddressComplete suggestions activate once configured.";
+        autocompleteHelperNote.style.display = "block";
+      }
     }
+  }
 
+  async function handleRedirectReturn() {
+    const paymentIntentId = urlParams.get("payment_intent");
+    const redirectStatus = urlParams.get("redirect_status");
+
+    if (paymentIntentId) {
+      if (redirectStatus === "succeeded" || redirectStatus === "processing") {
+        try {
+          await verifyAndFinalizePayment(paymentIntentId);
+          return true;
+        } catch (err) {
+          render();
+          showFormAlert(
+            err.message || "Payment verification failed. Please contact the studio."
+          );
+          return true;
+        }
+      } else {
+        render();
+        showFormAlert(
+          "Payment was not completed. Please review your payment details and try again."
+        );
+        return true;
+      }
+    }
     return false;
   }
-
-  form.addEventListener("submit", (e) => {
-    e.preventDefault();
-    submitOrder();
-  });
 
   const cartDrawerCheckoutBtn = document.getElementById("checkout-btn");
   if (cartDrawerCheckoutBtn) {
@@ -1459,21 +1952,17 @@
         window.location.href = "checkout.html";
         return;
       }
-      const cart = await loadCart();
-      if (cart.length > 0) {
+      await loadCart();
+      if (state.cart.length > 0) {
         render();
         form.scrollIntoView({ behavior: "smooth" });
       }
     });
   }
 
-  // =========================================================================
-  // 13. INITIALIZATION
-  // =========================================================================
-
   (async function initCheckout() {
-    await loadCart();
-    const handled = await handleStripeReturn();
+    await Promise.all([loadCheckoutConfig(), loadCart()]);
+    const handled = await handleRedirectReturn();
     if (!handled) {
       render();
     }

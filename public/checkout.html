@@ -21,7 +21,7 @@
   <!-- Minimal Header -->
   <header class="studio-header" id="header">
     <div class="header-container">
-      
+
       <!-- Mobile Burger -->
       <button class="burger-btn" id="burger-menu" aria-label="Open menu">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
@@ -82,7 +82,7 @@
           </li>
 
           <li class="nav-item has-dropdown">
-            <a href="about.html" class="nav-anchor" style="border-bottom: 1.5px solid var(--text-main);">About us</a>
+            <a href="about.html" class="nav-anchor">About us</a>
             <div class="dropdown-panel simple-panel">
               <ul class="simple-links">
                 <li><a href="about.html">Monroe Studio Story</a></li>
@@ -198,26 +198,56 @@
   </div>
 
   <!-- ============================================================
-       CHECKOUT PAGE CONTENT (CANADA - EN)
+       CHECKOUT PAGE CONTENT (MONROE CLOSET STUDIO — CANADA)
        ============================================================ -->
   <main class="checkout-main">
     <div class="container">
 
-      <!-- Breadcrumb -->
-      <nav class="checkout-breadcrumb" aria-label="Breadcrumb">
-        <a href="index.html">Home</a>
-        <span>/</span>
-        <a href="shop.html" id="checkout-crumb-parent">Shop</a>
-        <span>/</span>
-        <span class="active-crumb" id="checkout-crumb-active">Checkout</span>
-      </nav>
+      <!-- Breadcrumb + Order Tracking Link -->
+      <div class="checkout-top-bar">
+        <nav class="checkout-breadcrumb" aria-label="Breadcrumb">
+          <a href="index.html">Home</a>
+          <span>/</span>
+          <a href="shop.html" id="checkout-crumb-parent">Shop</a>
+          <span>/</span>
+          <span class="active-crumb" id="checkout-crumb-active">Checkout</span>
+        </nav>
 
-      <div class="checkout-page-header">
-        <span class="page-kicker" id="checkout-kicker">SECURE CHECKOUT — CANADA</span>
-        <h1 class="checkout-page-title" id="checkout-title">Order Summary</h1>
+        <button type="button" class="track-lookup-toggle" id="track-lookup-toggle">
+          Track an Order
+        </button>
       </div>
 
-      <!-- Rental Mode Banner (shown when in rental mode) -->
+      <!-- Order Tracking Lookup Drawer/Card (Hidden by default) -->
+      <section class="order-lookup-panel" id="order-lookup-panel" style="display:none;" aria-label="Order Tracking Lookup">
+        <div class="order-lookup-header">
+          <div>
+            <span class="step-kicker">SHIPMENT &amp; ORDER STATUS</span>
+            <h2 class="order-lookup-title">Check Your Order</h2>
+          </div>
+          <button type="button" class="order-lookup-close" id="order-lookup-close" aria-label="Close tracking lookup">✕</button>
+        </div>
+        <form class="order-lookup-form" id="order-lookup-form" novalidate>
+          <div class="checkout-field">
+            <label for="lookup-order-number">Order Number</label>
+            <input type="text" id="lookup-order-number" placeholder="MCS-CA-261207-1234" required>
+          </div>
+          <div class="checkout-field">
+            <label for="lookup-email">Email Address</label>
+            <input type="email" id="lookup-email" placeholder="client@example.com" required>
+          </div>
+          <button type="submit" class="lookup-submit-btn" id="lookup-submit-btn">View Status</button>
+        </form>
+        <div id="order-lookup-result" class="order-lookup-result" style="display:none;"></div>
+      </section>
+
+      <header class="checkout-page-header">
+        <span class="page-kicker" id="checkout-kicker">MONROE CLOSET STUDIO · CANADA</span>
+        <h1 class="checkout-page-title" id="checkout-title">Checkout</h1>
+        <p class="checkout-page-sub" id="checkout-subtitle">Curated archival acquisition &amp; private client fulfillment</p>
+      </header>
+
+      <!-- Rental Mode Banner (shown when ?mode=rental) -->
       <div class="checkout-rental-banner" id="checkout-rental-banner" style="display:none;">
         <div class="rental-banner-content">
           <span class="rental-banner-tag">ARCHIVE RENTAL</span>
@@ -226,7 +256,7 @@
         <a href="checkout.html" class="rental-banner-switch" id="rental-banner-switch">Switch to standard shopping bag</a>
       </div>
 
-      <!-- Empty state (shown when cart is empty) -->
+      <!-- Empty State -->
       <div class="checkout-empty" id="checkout-empty" style="display:none;">
         <div class="checkout-empty-icon">
           <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
@@ -241,81 +271,25 @@
         <a href="shop.html" class="checkout-empty-cta">Explore The Archive →</a>
       </div>
 
-      <!-- Main checkout layout -->
+      <!-- ============================================================
+           MAIN TWO-COLUMN EDITORIAL CHECKOUT WORKSPACE
+           ============================================================ -->
       <div class="checkout-layout" id="checkout-layout" style="display:none;">
 
-        <!-- LEFT: Items List -->
-        <div class="checkout-items-col">
-          <div class="checkout-section-label">
-            <span id="checkout-section-title">Archival Pieces</span>
-            <span class="checkout-items-count" id="checkout-items-count"></span>
-          </div>
+        <!-- LEFT COLUMN: STEPS 2 -> 5 -->
+        <div class="checkout-steps-col">
+          <form class="checkout-form" id="checkout-form" novalidate>
 
-          <div class="checkout-items-list" id="checkout-items-list">
-            <!-- Rendered by checkout.js -->
-          </div>
-
-          <!-- RENTAL SPECIFIC DATES & DURATION PICKER -->
-          <div class="checkout-rental-options" id="checkout-rental-options" style="display:none;">
-            <div class="rental-options-header">
-              <span class="rental-options-title">Rental Period & Dates</span>
-              <span class="rental-options-sub">Standard archival rental starts from 3 days</span>
-            </div>
-
-            <div class="rental-dates-grid">
-              <div class="rental-date-field">
-                <label for="rental-start-date">Start Date / Fitting <span class="req">*</span></label>
-                <input type="date" id="rental-start-date" name="rental_start_date" required>
+            <!-- STEP 2: CUSTOMER INFORMATION -->
+            <section class="checkout-step-block" id="step-customer" aria-labelledby="step-customer-heading">
+              <div class="step-header">
+                <span class="step-index">01</span>
+                <div class="step-heading-group">
+                  <span class="step-kicker">GUEST CHECKOUT</span>
+                  <h2 class="step-title" id="step-customer-heading">Customer Information</h2>
+                </div>
               </div>
 
-              <div class="rental-date-field">
-                <label for="rental-end-date">Return Date <span class="req">*</span></label>
-                <input type="date" id="rental-end-date" name="rental_end_date" required>
-              </div>
-            </div>
-
-            <div class="rental-summary-row">
-              <div class="rental-duration-pill" id="rental-duration-badge">3 Days Rental</div>
-              <div class="rental-calc-breakdown" id="rental-rate-breakdown">Calculating rental rates…</div>
-            </div>
-
-            <div class="rental-deposit-notice">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="flex-shrink:0;">
-                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-              </svg>
-              <span><strong>Archive Preservation & Deposit:</strong> Complimentary white-glove archival cleaning is included. A refundable security hold of CA$250 is placed at dispatch/fitting and released upon safe return.</span>
-            </div>
-          </div>
-
-          <!-- Totals -->
-          <div class="checkout-totals">
-            <div class="checkout-total-row">
-              <span id="checkout-subtotal-label">Subtotal</span>
-              <span id="checkout-subtotal">CA$0.00</span>
-            </div>
-            <div class="checkout-total-row checkout-total-delivery">
-              <span>Delivery / Showroom Collection</span>
-              <span class="checkout-delivery-note" id="checkout-delivery-cost">Calculated by shipping method</span>
-            </div>
-            <div class="checkout-total-row checkout-total-tax">
-              <span id="checkout-tax-label">Estimated Tax (ON HST 13%)</span>
-              <span id="checkout-tax">CA$0.00</span>
-            </div>
-            <div class="checkout-total-row checkout-total-grand">
-              <span>Total (CAD)</span>
-              <span id="checkout-total">CA$0.00</span>
-            </div>
-          </div>
-        </div>
-
-        <!-- RIGHT: Contact & Shipping Form -->
-        <div class="checkout-form-col">
-          <div class="checkout-form-box">
-            <h2 class="checkout-form-title" id="checkout-form-title">Shipping & Payment</h2>
-            <p class="checkout-form-subtitle" id="checkout-form-subtitle">Complete your order with secure Stripe checkout or concierge private arrangement.</p>
-
-            <form class="checkout-form" id="checkout-form" novalidate>
-              <!-- RENTAL PURPOSE (Shown in rental mode) -->
               <div class="checkout-field" id="field-rental-purpose-group" style="display:none;">
                 <label for="checkout-rental-purpose">Rental Purpose / Event Type <span class="req">*</span></label>
                 <select id="checkout-rental-purpose" name="rental_purpose">
@@ -323,52 +297,150 @@
                   <option value="Red Carpet / Gala / Film Festival">Red Carpet / Gala / Film Festival</option>
                   <option value="Private Event / Wedding / Party">Private Event / Wedding / Party</option>
                   <option value="Film / TV / Commercial Production">Film / TV / Commercial Production</option>
-                  <option value="Personal Styling & Wardrobe">Personal Styling & Wardrobe</option>
+                  <option value="Personal Styling & Wardrobe">Personal Styling &amp; Wardrobe</option>
                   <option value="Other Special Occasion">Other Special Occasion</option>
                 </select>
               </div>
 
-              <div class="checkout-field">
-                <label for="checkout-name">Full Name <span class="req">*</span></label>
-                <input type="text" id="checkout-name" name="name" placeholder="Lauren Miller" required autocomplete="name">
+              <div class="checkout-field-row equal-cols">
+                <div class="checkout-field">
+                  <label for="checkout-first-name">First Name <span class="req">*</span></label>
+                  <input type="text" id="checkout-first-name" name="first_name" placeholder="Lauren" required autocomplete="given-name">
+                </div>
+                <div class="checkout-field">
+                  <label for="checkout-last-name">Last Name <span class="req">*</span></label>
+                  <input type="text" id="checkout-last-name" name="last_name" placeholder="Miller" required autocomplete="family-name">
+                </div>
+              </div>
+
+              <div class="checkout-field-row equal-cols">
+                <div class="checkout-field">
+                  <label for="checkout-email">Email Address <span class="req">*</span></label>
+                  <input type="email" id="checkout-email" name="email" placeholder="lauren@example.com" required autocomplete="email">
+                </div>
+                <div class="checkout-field">
+                  <label for="checkout-phone">Phone Number <span class="req">*</span></label>
+                  <input type="tel" id="checkout-phone" name="phone" placeholder="+1 (416) 555-0192" required autocomplete="tel">
+                </div>
               </div>
 
               <div class="checkout-field">
-                <label for="checkout-phone">Phone Number <span class="req">*</span></label>
-                <input type="tel" id="checkout-phone" name="phone" placeholder="+1 (416) 555-0192" required autocomplete="tel">
-              </div>
-
-              <div class="checkout-field">
-                <label for="checkout-email">Email Address <span class="req">*</span></label>
-                <input type="email" id="checkout-email" name="email" placeholder="lauren@example.com" required autocomplete="email">
-              </div>
-
-              <div class="checkout-field">
-                <label for="checkout-social">Instagram / Concierge Handle</label>
+                <label for="checkout-social">Instagram / Concierge Handle <span class="opt-label">(Optional)</span></label>
                 <input type="text" id="checkout-social" name="social_handle" maxlength="100" placeholder="@username" autocomplete="off">
               </div>
+            </section>
 
-              <div class="checkout-field">
-                <label for="checkout-delivery">Delivery / Shipping Method <span class="req">*</span></label>
-                <select id="checkout-delivery" name="delivery_method" required>
-                  <option value="canada_post_expedited" selected>Canada Post Expedited Parcel (3–5 business days)</option>
-                  <option value="canada_post_post_office">Canada Post — Deliver to Post Office (Select Branch)</option>
-                  <option value="canada_post_xpresspost">Canada Post Xpresspost (1–2 business days — + CA$35.00)</option>
-                  <option value="showroom_pickup">Studio Showroom Pickup (Toronto, ON — By Appointment)</option>
-                  <option value="international">Worldwide Express (DHL / FedEx International)</option>
-                </select>
+            <!-- STEP 3: SPLIT-SCREEN FULFILLMENT METHOD -->
+            <section class="checkout-step-block" id="step-fulfillment" aria-labelledby="step-fulfillment-heading">
+              <div class="step-header">
+                <span class="step-index">02</span>
+                <div class="step-heading-group">
+                  <span class="step-kicker">FULFILLMENT METHOD</span>
+                  <h2 class="step-title" id="step-fulfillment-heading">Delivery or Local Pickup</h2>
+                </div>
               </div>
 
-              <div class="checkout-field">
-                <label for="checkout-address" id="checkout-address-label">Street Address <span class="req">*</span></label>
-                <input type="text" id="checkout-address" name="address" placeholder="123 Queen St W" required autocomplete="street-address">
+              <div class="fulfillment-split-grid" role="radiogroup" aria-label="Select Fulfillment Method">
+                <!-- LEFT SIDE: DELIVERY -->
+                <button
+                  type="button"
+                  class="fulfillment-card is-selected"
+                  id="fulfillment-card-delivery"
+                  data-fulfillment="delivery"
+                  role="radio"
+                  aria-checked="true"
+                >
+                  <div class="fulfillment-card-top">
+                    <span class="fulfillment-eyebrow">CANADA POST</span>
+                    <span class="fulfillment-radio-dot" aria-hidden="true"></span>
+                  </div>
+                  <h3 class="fulfillment-card-title">Delivery</h3>
+                  <p class="fulfillment-card-desc">
+                    Insured doorstep shipping across Canada via Canada Post with live rates, estimated delivery, and dispatch tracking.
+                  </p>
+                  <div class="fulfillment-card-meta" id="delivery-card-rate-preview">
+                    Calculated by postal code
+                  </div>
+                </button>
+
+                <!-- RIGHT SIDE: LOCAL PICKUP -->
+                <button
+                  type="button"
+                  class="fulfillment-card"
+                  id="fulfillment-card-pickup"
+                  data-fulfillment="pickup"
+                  role="radio"
+                  aria-checked="false"
+                >
+                  <div class="fulfillment-card-top">
+                    <span class="fulfillment-eyebrow">TORONTO SHOWROOM</span>
+                    <span class="fulfillment-radio-dot" aria-hidden="true"></span>
+                  </div>
+                  <h3 class="fulfillment-card-title">Local Pickup</h3>
+                  <div class="fulfillment-pickup-address" id="pickup-location-details">
+                    <strong>Monroe Studio Showroom</strong><br>
+                    Queen St W, Toronto, ON<br>
+                    M5V 2Z3<br>
+                    <span class="pickup-note">Pickup by appointment.</span>
+                  </div>
+                  <div class="fulfillment-card-meta fulfillment-card-free">
+                    Complimentary · CA$0.00
+                  </div>
+                </button>
+              </div>
+            </section>
+
+            <!-- STEP 4: SHIPPING INFORMATION (ONLY SHOWN FOR DELIVERY) -->
+            <section class="checkout-step-block" id="step-shipping" aria-labelledby="step-shipping-heading">
+              <div class="step-header">
+                <span class="step-index">03</span>
+                <div class="step-heading-group">
+                  <span class="step-kicker">CANADA POST SHIPPING</span>
+                  <h2 class="step-title" id="step-shipping-heading">Shipping Address &amp; Service</h2>
+                </div>
               </div>
 
-              <div class="checkout-field-row">
+              <!-- Rental White Glove Option (shown only in rental mode) -->
+              <div class="rental-delivery-mode-bar" id="rental-delivery-mode-bar" style="display:none;">
+                <label class="rental-courier-toggle">
+                  <input type="checkbox" id="rental-white-glove-toggle">
+                  <span>Use White Glove Toronto / GTA Courier (+ CA$25.00) instead of Canada Post</span>
+                </label>
+              </div>
+
+              <!-- Address Autocomplete Field -->
+              <div class="checkout-field address-autocomplete-wrap">
+                <label for="checkout-address">Street Address <span class="req">*</span></label>
+                <div class="autocomplete-input-shell">
+                  <input
+                    type="text"
+                    id="checkout-address"
+                    name="address"
+                    placeholder="Start typing your Canadian street address…"
+                    required
+                    autocomplete="off"
+                    aria-autocomplete="list"
+                    aria-controls="address-suggestions-list"
+                    aria-expanded="false"
+                  >
+                  <span class="autocomplete-provider-tag" id="autocomplete-status-tag">Canada Post AddressComplete</span>
+                </div>
+                <ul class="address-suggestions-list" id="address-suggestions-list" role="listbox" style="display:none;"></ul>
+                <p class="field-helper-note" id="autocomplete-helper-note" style="display:none;"></p>
+              </div>
+
+              <div class="checkout-field-row equal-cols">
+                <div class="checkout-field">
+                  <label for="checkout-unit">Apartment, Suite, Unit <span class="opt-label">(Optional)</span></label>
+                  <input type="text" id="checkout-unit" name="unit" placeholder="Suite 402" autocomplete="address-line2">
+                </div>
                 <div class="checkout-field">
                   <label for="checkout-city">City <span class="req">*</span></label>
                   <input type="text" id="checkout-city" name="city" placeholder="Toronto" required autocomplete="address-level2">
                 </div>
+              </div>
+
+              <div class="checkout-field-row three-cols">
                 <div class="checkout-field">
                   <label for="checkout-province">Province / Territory <span class="req">*</span></label>
                   <select id="checkout-province" name="province" required autocomplete="address-level1">
@@ -385,65 +457,210 @@
                     <option value="NT">Northwest Territories (NT)</option>
                     <option value="YT">Yukon (YT)</option>
                     <option value="NU">Nunavut (NU)</option>
-                    <option value="OTHER">International / Outside Canada</option>
                   </select>
+                </div>
+                <div class="checkout-field">
+                  <label for="checkout-postal">Postal Code <span class="req">*</span></label>
+                  <input type="text" id="checkout-postal" name="postal_code" placeholder="M5V 2Z3" maxlength="7" required autocomplete="postal-code">
+                </div>
+                <div class="checkout-field">
+                  <label for="checkout-country">Country</label>
+                  <input type="text" id="checkout-country" name="country" value="Canada" readonly aria-readonly="true">
                 </div>
               </div>
 
+              <!-- Canada Post Shipping Rates Selector -->
+              <div class="canada-post-rates-section" id="canada-post-rates-section">
+                <div class="rates-section-header">
+                  <span class="rates-section-title">Canada Post Delivery Options</span>
+                  <button type="button" class="rates-refresh-btn" id="refresh-rates-btn">Calculate Rates</button>
+                </div>
+                <div class="canada-post-rates-list" id="canada-post-rates-list">
+                  <div class="rates-empty-state">
+                    Enter your Canadian postal code above to retrieve live Canada Post shipping rates and delivery estimates.
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- ORDER NOTES -->
+            <section class="checkout-step-block checkout-notes-block">
               <div class="checkout-field">
-                <label for="checkout-postal" id="checkout-postal-label">Postal Code <span class="req">*</span></label>
-                <input type="text" id="checkout-postal" name="postal_code" placeholder="M5V 2Z3" required autocomplete="postal-code">
+                <label for="checkout-notes" id="checkout-notes-label">Order Notes &amp; Fitting Instructions <span class="opt-label">(Optional)</span></label>
+                <textarea id="checkout-notes" name="notes" rows="2" placeholder="Preferred pickup window, concierge instructions, or garment notes."></textarea>
+              </div>
+            </section>
+
+            <!-- STEP 5: PAYMENT (EXPRESS CHECKOUT + STRIPE PAYMENT ELEMENT + COD) -->
+            <section class="checkout-step-block" id="step-payment" aria-labelledby="step-payment-heading">
+              <div class="step-header">
+                <span class="step-index" id="step-payment-index">04</span>
+                <div class="step-heading-group">
+                  <span class="step-kicker">ENCRYPTED PAYMENT</span>
+                  <h2 class="step-title" id="step-payment-heading">Payment</h2>
+                </div>
               </div>
 
-              <div class="checkout-field">
-                <label for="checkout-payment">Payment Method <span class="req">*</span></label>
-                <select id="checkout-payment" name="payment_method" required>
-                  <option value="stripe" selected>Credit Card / Apple Pay / Google Pay (Stripe)</option>
-                  <option value="cash_on_delivery">Cash on delivery</option>
-                </select>
+              <!-- Payment Method Selector (Preserves Cash on Delivery) -->
+              <div class="payment-method-tabs" role="tablist" aria-label="Payment Method">
+                <button type="button" class="payment-tab is-active" id="pay-tab-stripe" data-payment-method="stripe" role="tab" aria-selected="true">
+                  <span>Card &amp; Express Pay</span>
+                  <span class="payment-tab-sub">Stripe Secure</span>
+                </button>
+                <button type="button" class="payment-tab" id="pay-tab-cod" data-payment-method="cash_on_delivery" role="tab" aria-selected="false">
+                  <span>Cash on Delivery</span>
+                  <span class="payment-tab-sub">Pay at Handover / Showroom</span>
+                </button>
               </div>
 
-              <div class="checkout-field">
-                <label for="checkout-notes" id="checkout-notes-label">Order Notes & Fitting Instructions</label>
-                <textarea id="checkout-notes" name="notes" rows="3" placeholder="Special handling, sizing questions, preferred delivery schedule, etc."></textarea>
+              <!-- STRIPE CONTAINER -->
+              <div id="stripe-payment-section">
+                <!-- Express Checkout Element (only visible when Apple Pay / Google Pay / Link is available) -->
+                <div id="express-checkout-wrapper" style="display:none;">
+                  <div class="express-checkout-label">Express Checkout</div>
+                  <div id="express-checkout-element"></div>
+                  <div class="payment-or-divider" id="express-or-divider">
+                    <span>OR</span>
+                  </div>
+                </div>
+
+                <!-- Stripe Payment Element -->
+                <div id="payment-element-wrapper">
+                  <div id="payment-element"></div>
+                  <div id="stripe-config-notice" class="checkout-inline-notice" style="display:none;"></div>
+                </div>
               </div>
 
+              <!-- CASH ON DELIVERY INFO -->
+              <div id="cod-payment-section" class="cod-info-box" style="display:none;">
+                <p>
+                  <strong>Cash on Delivery / Showroom Settlement:</strong> Your order will be reserved immediately and settled in person at handover or showroom pickup.
+                </p>
+              </div>
+
+              <!-- Inline Error Alert -->
+              <div id="checkout-submit-alert" role="alert" style="display:none;"></div>
+
+              <!-- Primary Submit Button -->
               <button type="submit" class="checkout-submit-btn" id="checkout-submit-btn">
-                <span class="btn-text" id="checkout-submit-btn-text">Proceed to Checkout</span>
+                <span class="btn-text" id="checkout-submit-btn-text">Pay CA$0.00</span>
                 <span class="btn-loading" style="display:none;">
                   <svg class="spinner" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10" stroke-dasharray="60" stroke-dashoffset="20"/></svg>
-                  Connecting to Stripe…
+                  <span id="checkout-loading-label">Processing…</span>
                 </span>
               </button>
 
-             
-
               <p class="checkout-disclaimer" id="checkout-disclaimer">
-                All archival sales are inspected and certified authentic by Monroe Closet Studio. Taxes and delivery calculated in CAD.
+                All archival pieces are inspected and authenticated by Monroe Closet Studio. Payments are encrypted and processed directly via Stripe in CAD.
               </p>
-            </form>
-          </div>
+            </section>
+
+          </form>
         </div>
+
+        <!-- RIGHT COLUMN: STEP 1 — STICKY ORDER SUMMARY -->
+        <aside class="checkout-summary-col" aria-label="Order Summary">
+          <div class="checkout-summary-box">
+            <div class="checkout-section-label">
+              <div>
+                <span class="step-kicker">ORDER SUMMARY</span>
+                <span id="checkout-section-title">Archival Pieces</span>
+              </div>
+              <span class="checkout-items-count" id="checkout-items-count"></span>
+            </div>
+
+            <div class="checkout-items-list" id="checkout-items-list">
+              <!-- Rendered by checkout.js -->
+            </div>
+
+            <!-- RENTAL SPECIFIC DATES & DURATION PICKER -->
+            <div class="checkout-rental-options" id="checkout-rental-options" style="display:none;">
+              <div class="rental-options-header">
+                <span class="rental-options-title">Rental Period &amp; Dates</span>
+                <span class="rental-options-sub">Standard archival rental starts from 3 days</span>
+              </div>
+
+              <div class="rental-dates-grid">
+                <div class="rental-date-field">
+                  <label for="rental-start-date">Start Date / Fitting <span class="req">*</span></label>
+                  <input type="date" id="rental-start-date" name="rental_start_date" required>
+                </div>
+
+                <div class="rental-date-field">
+                  <label for="rental-end-date">Return Date <span class="req">*</span></label>
+                  <input type="date" id="rental-end-date" name="rental_end_date" required>
+                </div>
+              </div>
+
+              <div class="rental-summary-row">
+                <div class="rental-duration-pill" id="rental-duration-badge">3 Days Rental</div>
+                <div class="rental-calc-breakdown" id="rental-rate-breakdown">Calculating rental rates…</div>
+              </div>
+
+              <div class="rental-deposit-notice">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="flex-shrink:0;">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                </svg>
+                <span><strong>Archive Preservation &amp; Deposit:</strong> Complimentary white-glove archival cleaning is included. A refundable security hold of CA$250 is placed at dispatch/fitting and released upon safe return.</span>
+              </div>
+            </div>
+
+            <div class="checkout-modify-bag">
+              <a href="shop.html" id="modify-bag-link">← Continue browsing or modify bag</a>
+            </div>
+
+            <!-- Totals -->
+            <div class="checkout-totals">
+              <div class="checkout-total-row">
+                <span id="checkout-subtotal-label">Subtotal</span>
+                <span id="checkout-subtotal">CA$0.00</span>
+              </div>
+              <div class="checkout-total-row checkout-total-delivery">
+                <span id="checkout-delivery-label">Shipping (Canada Post)</span>
+                <span class="checkout-delivery-note" id="checkout-delivery-cost">Calculated by postal code</span>
+              </div>
+              <div class="checkout-total-row checkout-total-tax">
+                <span id="checkout-tax-label">Estimated Tax (ON HST 13%)</span>
+                <span id="checkout-tax">CA$0.00</span>
+              </div>
+              <div class="checkout-total-row checkout-total-grand">
+                <span>Total (CAD)</span>
+                <span id="checkout-total">CA$0.00</span>
+              </div>
+            </div>
+          </div>
+        </aside>
+
       </div>
 
-      <!-- Success state (shown after order placed or Stripe return) -->
-      <div class="checkout-success" id="checkout-success" style="display:none;">
+      <!-- ============================================================
+           STEP 6: BRANDED ORDER CONFIRMATION
+           ============================================================ -->
+      <section class="checkout-success" id="checkout-success" style="display:none;" aria-live="polite">
         <div class="checkout-success-icon">
-          <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="#111" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="#111" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="10"/>
             <path d="m8 12 3 3 5-6"/>
           </svg>
         </div>
-        <span class="page-kicker">ORDER CONFIRMED</span>
-        <h2 class="checkout-success-title">Thank You</h2>
-        <p class="checkout-success-lead">Your archival order <strong id="checkout-order-number"></strong> has been successfully placed.</p>
-        <p class="checkout-success-text">A confirmation email has been dispatched. Our studio concierge will contact you with tracking details and dispatch confirmation.</p>
-        <div class="checkout-success-summary" id="checkout-success-summary" style="display:none;"></div>
+        <span class="page-kicker" id="checkout-success-kicker">ORDER CONFIRMED</span>
+        <h2 class="checkout-success-title" id="checkout-success-title">Thank You</h2>
+        <p class="checkout-success-lead">
+          <span id="checkout-success-lead-text">Your order</span>
+          <strong id="checkout-order-number"></strong>
+          <span>has been confirmed.</span>
+        </p>
+        <p class="checkout-success-text" id="checkout-success-text">
+          Payment has been received. Our studio team will prepare your archival piece for fulfillment.
+        </p>
+
+        <div class="checkout-confirmation-grid" id="checkout-success-summary"></div>
+
         <div class="checkout-success-actions">
           <a href="shop.html" class="checkout-success-btn">Continue Exploring The Archive</a>
           <a href="https://www.instagram.com/monroecloset.studio" target="_blank" rel="noopener" class="checkout-success-link">Connect with @monroecloset.studio on Instagram →</a>
         </div>
-      </div>
+      </section>
 
     </div>
   </main>
@@ -459,7 +676,7 @@
           <a href="rental-agreement.html">Rental Agreement</a>
           <a href="privacy.html">Privacy</a>
           <a href="terms.html">Terms</a>
-          <a href="shipping-returns.html">Shipping & Returns</a>
+          <a href="shipping-returns.html">Shipping &amp; Returns</a>
           <a href="https://www.instagram.com/monroecloset.studio" target="_blank" rel="noopener">Instagram</a>
         </div>
       </div>
@@ -468,6 +685,7 @@
 
   <div class="toast-wrap" id="toast-container"></div>
 
+  <script src="https://js.stripe.com/v3/"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="products-data.js"></script>
   <script src="script.js"></script>

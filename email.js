@@ -126,6 +126,8 @@ function renderOrderEmail(order) {
   // Shipping & Address
   const rawDeliveryMethod = order.delivery_method || order.deliveryMethod || "canada_post_expedited";
   const deliveryLabels = {
+    delivery: order.shipping_service_name || "Canada Post Delivery",
+    pickup: "Monroe Studio Showroom Pickup (Toronto, ON)",
     canada_post_post_office: "Canada Post — Відділення (Post Office Pickup)",
     canada_post_expedited: "Canada Post Expedited Parcel",
     canada_post_xpresspost: "Canada Post Xpresspost",
@@ -135,7 +137,9 @@ function renderOrderEmail(order) {
     showroom_fitting: "Studio Showroom Fitting & Collection (Toronto, ON)",
     international: "Worldwide Express (DHL / FedEx)",
   };
-  const deliveryMethod = escapeHtml(deliveryLabels[rawDeliveryMethod] || rawDeliveryMethod);
+  const deliveryMethod = escapeHtml(
+    order.shipping_service_name || deliveryLabels[rawDeliveryMethod] || rawDeliveryMethod
+  );
   const address = escapeHtml(order.branch_or_address || order.address || "Не вказано");
   const city = escapeHtml(order.city || "");
   const officeName = escapeHtml(order.canada_post_office_name || "");

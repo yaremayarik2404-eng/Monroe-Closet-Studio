@@ -486,6 +486,17 @@ function populateBrandFilter() {
   }
 }
 
+function isProductSold(product) {
+  if (!product) return false;
+  return Boolean(product.isSold) || (product.stock !== undefined && product.stock !== null && Number(product.stock) <= 0);
+}
+
+function renderSoldRibbonHtml(isSold, sizeClass = "") {
+  if (!isSold) return "";
+  const cls = sizeClass ? `sold-out-ribbon ${sizeClass}` : "sold-out-ribbon";
+  return `<div class="${cls}">Sold out</div>`;
+}
+
 function renderShopCatalog() {
   const grid = document.getElementById("catalog-products-grid");
   const emptyView = document.getElementById("catalog-empty-view");
@@ -548,6 +559,7 @@ function renderShopCatalog() {
         <a href="product.html?id=${item.id}" class="product-media" title="View ${item.title}">
           <img src="${mainImg}" alt="${item.brand} ${item.title}" class="img-main" loading="lazy">
           <img src="${hoverImg}" alt="${item.brand} ${item.title}" class="img-hover" loading="lazy">
+          ${renderSoldRibbonHtml(isProductSold(item))}
         </a>
         <div class="product-meta">
           <span class="meta-brand">${item.brand}</span>
@@ -636,6 +648,7 @@ function initProductDetailPage() {
 
 const details = product.details || {};
   const images = (product.images && product.images.length > 0) ? product.images : ["img/monroe-logo.png"];
+  const isSold = isProductSold(product);
 
   // Словник гарних назв для стандартних ключів (для кастомних назва підтягнеться автоматично)
   const specLabelsMap = {
@@ -675,12 +688,14 @@ const details = product.details || {};
             ${images.map((imgUrl, i) => `
               <button class="thumb-btn ${i === 0 ? 'is-active' : ''}" onclick="switchDetailPhoto('${imgUrl}', this)" aria-label="Angle ${i + 1}">
                 <img src="${imgUrl}" alt="Thumbnail ${i + 1}">
+                ${renderSoldRibbonHtml(isSold, "sold-out-ribbon--xs")}
               </button>
             `).join("")}
           </div>
 
           <div class="product-main-stage">
             <img src="${images[0]}" alt="${product.brand} ${product.title}" id="detail-main-img" class="detail-main-photo">
+            ${renderSoldRibbonHtml(isSold, "sold-out-ribbon--lg")}
           </div>
         </div>
 
@@ -709,7 +724,7 @@ const details = product.details || {};
 
           <!-- Primary Actions -->
           <div class="editorial-actions">
-            ${(product.isSold || (product.stock !== undefined && product.stock <= 0)) ? `
+            ${isSold ? `
               <button class="btn-add-bag" disabled style="opacity:0.5;cursor:not-allowed;">
                 Sold Out
               </button>
@@ -770,6 +785,7 @@ const details = product.details || {};
                 <a href="product.html?id=${rel.id}" class="product-media">
                   <img src="${rMain}" alt="${rel.title}" class="img-main">
                   <img src="${rHov}" alt="${rel.title}" class="img-hover">
+                  ${renderSoldRibbonHtml(isProductSold(rel))}
                 </a>
                 <div class="product-meta">
                   <span class="meta-brand">${rel.brand}</span>
@@ -945,6 +961,7 @@ function renderRentalFeatured() {
         <a href="product.html?id=${item.id}" class="product-media" title="View ${item.title}">
           <img src="${mainImg}" alt="${item.brand} ${item.title}" class="img-main" loading="lazy">
           <img src="${hoverImg}" alt="${item.brand} ${item.title}" class="img-hover" loading="lazy">
+          ${renderSoldRibbonHtml(isProductSold(item))}
         </a>
         <div class="product-meta">
           <span class="meta-brand">${item.brand}</span>
@@ -1011,6 +1028,7 @@ function renderRentalFeatured() {
             <a href="${productUrl}" class="product-media" title="View ${title}">
               ${mainImg ? `<img src="${mainImg}" alt="${imgAlt}" class="img-main" loading="lazy">` : ""}
               ${hoverImg ? `<img src="${hoverImg}" alt="${imgAlt}" class="img-hover" loading="lazy">` : ""}
+              ${renderSoldRibbonHtml(isProductSold(product))}
             </a>
             <div class="product-meta">
               ${brand ? `<span class="meta-brand">${brand}</span>` : ""}
@@ -1079,6 +1097,7 @@ function renderHomeFeatured() {
           <a href="${url}" class="product-media" title="View ${item.title || ""}">
             ${mainImg ? `<img src="${mainImg}" alt="${altText}" class="img-main" loading="lazy">` : ""}
             ${hoverImg ? `<img src="${hoverImg}" alt="${altText}" class="img-hover" loading="lazy">` : ""}
+            ${renderSoldRibbonHtml(isProductSold(item))}
           </a>
           <div class="product-meta">
             ${item.brand ? `<span class="meta-brand">${item.brand}</span>` : ""}

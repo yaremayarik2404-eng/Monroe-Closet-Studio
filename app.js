@@ -1,24 +1,37 @@
 require("dotenv").config();
 const express = require("express");
 const path = require("path");
+const crypto = require("crypto");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 const { createClient } = require("@supabase/supabase-js");
 const emailTemplate = require("./email");
 const paidEmailTemplate = require("./emailPay");
+const { roundCurrency } = require("./lib/pricing");
 const {
-  roundCurrency,
-  getShippingFee,
-  getCanadianTax,
-  calculateRentalDays,
-  calculateRentalPrice,
-  datesOverlap,
-} = require("./lib/pricing");
-const {
+  getConfig: getCanadaPostConfig,
+  normalizePostalCode,
+  formatPostalCode,
+  calculateParcelSpecs,
   findPostOffices,
   getShippingRates,
-  createShipment,
+  findAddressSuggestions,
+  retrieveAddressDetails,
 } = require("./lib/canadaPost");
+const {
+  isMissingTableError,
+  isMissingColumnError,
+  generateOrderRef,
+  fetchProductsByIds,
+  normalizeFulfillmentMethod,
+  validateAndPriceOrder,
+  syncOrderToSupabase,
+  decrementStockForItems,
+  finalizePaidOrderFromPaymentIntent,
+  sanitizeOrderForCustomer,
+  dispatchOrderShipment,
+  fetchTrackingForOrder,
+} = require("./lib/orders");
 
 const app = express();
 const port = Number(process.env.PORT) || 3000;
@@ -50,7 +63,7 @@ if (!supabaseServiceKey) {
 const stripeSecretKey = (process.env.STRIPE_SECRET_KEY || "").trim();
 const isStripeConfigured = Boolean(
   stripeSecretKey &&
-  !stripeSecretKey.includes("replace_with_your_stripe_secret_key")
+    !stripeSecretKey.includes("replace_with_your_stripe_secret_key")
 );
 const stripe = isStripeConfigured ? require("stripe")(stripeSecretKey) : null;
 
@@ -96,6 +109,14 @@ function isPayStage(payload) {
   return stage === "pay" || payload.status === "paid_stripe";
 }
 
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 function renderEmailHtml(payload) {
   if (
     isPayStage(payload) &&
@@ -127,14 +148,6 @@ function renderEmailText(payload) {
     return emailTemplate.generateOrderText(payload);
   }
   return typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
-}
-
-function escapeHtml(str) {
-  return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 async function sendOrderEmail({ to, subject, html, text }) {
@@ -170,306 +183,85 @@ async function sendOrderEmail({ to, subject, html, text }) {
   return res.json();
 }
 
-// =============================================================================
-// SUPABASE INVENTORY, RENTAL OVERLAP & ORDER SYNC HELPERS
-// =============================================================================
-function isMissingTableError(err) {
-  if (!err) return false;
-  const msg = String(err.message || "").toLowerCase();
-  return (
-    err.code === "42P01" ||
-    err.code === "PGRST205" ||
-    msg.includes("does not exist") ||
-    msg.includes("could not find the table")
-  );
-}
-
-async function fetchProductsByIds(ids) {
-  if (!supabase || !Array.isArray(ids) || ids.length === 0) return new Map();
-  const uniqueIds = [...new Set(ids.map((id) => String(id)))];
-  const { data, error } = await supabase
-    .from("products")
-    .select("*")
-    .in("id", uniqueIds);
-
-  if (error) {
-    throw new Error(`Failed to fetch products from Supabase: ${error.message}`);
-  }
-
-  const map = new Map();
-  for (const row of data || []) {
-    map.set(String(row.id), row);
-  }
-  return map;
-}
-
-function getAvailableStock(product) {
-  if (!product || product.is_sold === true) return 0;
-  if (product.stock === undefined || product.stock === null) return 1;
-  return Math.max(0, Math.floor(Number(product.stock) || 0));
-}
-
-async function checkRentalOverlap(productId, startDate, endDate, excludeOrderRef = "") {
-  if (!supabase || !productId || !startDate || !endDate) {
-    return { available: true };
-  }
-
-  const { data, error } = await supabase
-    .from("orders")
-    .select("order_ref, status, rental_details, items")
-    .eq("type", "rental")
-    .in("status", ["pending_payment", "paid_stripe", "confirmed", "confirmed_cod"]);
-
-  if (error) {
-    if (isMissingTableError(error)) {
-      console.warn("⚠️ Таблиця `orders` ще не створена в Supabase — перевірку дат оренди пропущено.");
-      return { available: true, tableMissing: true };
-    }
-    throw new Error(`Rental overlap check failed: ${error.message}`);
-  }
-
-  const targetId = String(productId);
-  for (const row of data || []) {
-    if (excludeOrderRef && row.order_ref === excludeOrderRef) continue;
-    const details = row.rental_details || {};
-    const items = Array.isArray(row.items) ? row.items : [];
-    const matchesProduct = items.some((i) => String(i.id) === targetId);
-    if (!matchesProduct) continue;
-
-    if (datesOverlap(startDate, endDate, details.startDate, details.endDate)) {
-      return {
-        available: false,
-        conflictingRange: `${details.startDate} — ${details.endDate}`,
-      };
-    }
-  }
-
-  return { available: true };
-}
-
-async function validateAndPriceOrder(body = {}) {
-  const {
-    items,
-    isRental = false,
-    rentalStartDate,
-    rentalEndDate,
-    delivery_method,
-    province,
-    postal_code,
-    order_ref,
-  } = body;
-
-  if (!Array.isArray(items) || items.length === 0) {
-    return { ok: false, status: 400, error: "Cart is empty." };
-  }
-
-  const productIds = items.map((i) => i && i.id).filter(Boolean);
-  if (productIds.length === 0) {
-    return { ok: false, status: 400, error: "Invalid product items." };
-  }
-
-  const productsMap = await fetchProductsByIds(productIds);
-  const verifiedItems = [];
-  let subtotal = 0;
-
-  if (isRental) {
-    const firstItem = items[0];
-    const product = productsMap.get(String(firstItem.id));
-    if (!product) {
-      return { ok: false, status: 404, error: "Rental piece not found in catalog." };
-    }
-    if (!product.rental_available) {
-      return { ok: false, status: 400, error: "This piece is not available for rental." };
-    }
-    if (getAvailableStock(product) < 1) {
-      return { ok: false, status: 409, error: "This piece has been sold and is no longer available." };
-    }
-
-    const days = calculateRentalDays(rentalStartDate, rentalEndDate);
-    if (!days || days < 1) {
-      return { ok: false, status: 400, error: "Please select valid rental start and return dates." };
-    }
-
-    const overlap = await checkRentalOverlap(
-      product.id,
-      rentalStartDate,
-      rentalEndDate,
-      order_ref
-    );
-    if (!overlap.available) {
-      return {
-        ok: false,
-        status: 409,
-        error: `This piece is already reserved for ${overlap.conflictingRange}. Please choose different dates.`,
-      };
-    }
-
-    const pricing = calculateRentalPrice(product, days);
-    subtotal = pricing.total;
-
-    const firstImg = Array.isArray(product.images) ? product.images[0] : "";
-    verifiedItems.push({
-      id: product.id,
-      brand: product.brand || "Monroe Archive",
-      title: `[Archive Rental — ${pricing.days} Days] ${product.title || "Archival piece"}`,
-      price: pricing.total,
-      quantity: 1,
-      image: firstImg || "",
-    });
-  } else {
-    for (const reqItem of items) {
-      const product = productsMap.get(String(reqItem.id));
-      if (!product) {
-        return {
-          ok: false,
-          status: 404,
-          error: `Product #${reqItem.id} was not found in catalog.`,
-        };
-      }
-
-      const qty = Math.max(1, Math.floor(Number(reqItem.quantity) || 1));
-      const available = getAvailableStock(product);
-      if (available < qty) {
-        return {
-          ok: false,
-          status: 409,
-          error:
-            available === 0
-              ? `"${product.title}" is already sold out.`
-              : `Only ${available} unit(s) of "${product.title}" available.`,
-        };
-      }
-
-      const unitPrice = roundCurrency(Number(product.price) || 0);
-      if (unitPrice <= 0) {
-        return { ok: false, status: 400, error: `Invalid price for "${product.title}".` };
-      }
-
-      subtotal = roundCurrency(subtotal + unitPrice * qty);
-      const firstImg = Array.isArray(product.images) ? product.images[0] : "";
-      verifiedItems.push({
-        id: product.id,
-        brand: product.brand || "",
-        title: product.title || "Archival piece",
-        price: unitPrice,
-        quantity: qty,
-        image: firstImg || "",
-      });
-    }
-  }
-
-  let shippingFee = getShippingFee(delivery_method);
-  if (delivery_method === "canada_post_post_office" && postal_code) {
-    try {
-      const rateRes = await getShippingRates({ destinationPostal: postal_code, serviceCode: "DOM.EP" });
-      if (rateRes?.selectedRate?.price > 0) {
-        shippingFee = roundCurrency(rateRes.selectedRate.price);
-      }
-    } catch (_) {}
-  }
-  const tax = getCanadianTax(province, subtotal + shippingFee);
-  const grandTotal = roundCurrency(subtotal + shippingFee + tax.amount);
-
-  return {
-    ok: true,
-    verifiedItems,
-    subtotal,
-    shippingFee,
-    tax,
-    grandTotal,
+async function dispatchPaidNotificationEmail(order) {
+  const orderRef = order?.order_ref || order?.order_number || "MCS-CA";
+  const amountTotal = Number(order?.total_amount ?? 0);
+  const paidPayload = {
+    ...order,
+    order_ref: orderRef,
+    status: "paid_stripe",
+    stage: "pay",
   };
+  return sendOrderEmail({
+    to: payEmail,
+    subject: `[Monroe Archive] 💳 (Pay) Оплату підтверджено: #${orderRef} (CA$${amountTotal.toFixed(2)})`,
+    html: renderEmailHtml(paidPayload),
+    text: renderEmailText(paidPayload),
+  });
 }
 
-async function syncOrderToSupabase(orderRecord) {
-  if (!supabase || !orderRecord?.order_ref) return { skipped: true };
+// =============================================================================
+// STRIPE WEBHOOK (Raw body MUST come before express.json)
+// =============================================================================
+const sentPaidWebhookRefs = new Set();
+const processedWebhookEventIds = new Set();
 
-  const { error } = await supabase
-    .from("orders")
-    .upsert([orderRecord], { onConflict: "order_ref" });
+async function isWebhookEventAlreadyProcessed(eventId) {
+  if (processedWebhookEventIds.has(eventId)) return true;
+  if (!supabase || !eventId) return false;
+
+  const { data, error } = await supabase
+    .from("stripe_webhook_events")
+    .select("event_id")
+    .eq("event_id", eventId)
+    .maybeSingle();
 
   if (error) {
-    if (isMissingTableError(error)) {
-      console.warn("⚠️ Таблиця `orders` не знайдена в Supabase. Виконайте supabase/schema.sql.");
-      return { skipped: true, tableMissing: true };
+    if (!isMissingTableError(error)) {
+      console.warn("⚠️ Webhook idempotency lookup warning:", error.message);
     }
-    const msg = String(error.message || "");
-    const isMissingColumn =
-      error.code === "PGRST204" ||
-      error.code === "42703" ||
-      /Could not find the .* column|column .* of .* does not exist/i.test(msg);
-
-    if (isMissingColumn) {
-      const fallbackRecord = { ...orderRecord };
-      delete fallbackRecord.canada_post_office_id;
-      delete fallbackRecord.canada_post_office_name;
-      delete fallbackRecord.tracking_number;
-      delete fallbackRecord.tracking_url;
-      const { error: retryErr } = await supabase
-        .from("orders")
-        .upsert([fallbackRecord], { onConflict: "order_ref" });
-      if (!retryErr) {
-        return { ok: true, usedFallbackColumns: true };
-      }
-      throw retryErr;
-    }
-    throw error;
+    return false;
   }
-  return { ok: true };
+  return Boolean(data);
 }
 
-async function decrementStockForItems(items = []) {
-  if (!supabase || !Array.isArray(items) || items.length === 0) return;
-
-  for (const item of items) {
-    if (!item?.id) continue;
-    const { data: prod, error: fetchErr } = await supabase
-      .from("products")
-      .select("id, stock, is_sold")
-      .eq("id", item.id)
-      .maybeSingle();
-
-    if (fetchErr || !prod) continue;
-    const currentStock = getAvailableStock(prod);
-    const boughtQty = Math.max(1, Math.floor(Number(item.quantity) || 1));
-    const nextStock = Math.max(0, currentStock - boughtQty);
-
-    const { error: updErr } = await supabase
-      .from("products")
-      .update({
-        stock: nextStock,
-        is_sold: nextStock === 0,
-      })
-      .eq("id", item.id);
-
-    if (updErr) {
-      console.warn(`⚠️ Не вдалося оновити stock для товару #${item.id}:`, updErr.message);
-    }
+async function recordWebhookEventProcessed(event, paymentIntentId = null, orderRef = null) {
+  processedWebhookEventIds.add(event.id);
+  if (!supabase) return;
+  const { error } = await supabase.from("stripe_webhook_events").upsert(
+    [
+      {
+        event_id: event.id,
+        event_type: event.type,
+        payment_intent_id: paymentIntentId,
+        order_ref: orderRef,
+      },
+    ],
+    { onConflict: "event_id" }
+  );
+  if (error && !isMissingTableError(error)) {
+    console.warn("⚠️ Could not log webhook event:", error.message);
   }
 }
 
-async function markOrderPaidInSupabase(orderRef, session) {
+async function markLegacySessionPaid(orderRef, session) {
   if (!supabase || !orderRef) return { alreadyPaid: false };
-
   const { data: existing, error: fetchErr } = await supabase
     .from("orders")
     .select("order_ref, status, items, type")
     .eq("order_ref", orderRef)
     .maybeSingle();
 
-  if (fetchErr) {
-    if (isMissingTableError(fetchErr)) {
-      console.warn("⚠️ Таблиця `orders` не знайдена в Supabase.");
-      return { alreadyPaid: false, tableMissing: true };
-    }
+  if (fetchErr && !isMissingTableError(fetchErr)) {
     console.warn("⚠️ Помилка читання замовлення з Supabase:", fetchErr.message);
   }
-
   if (existing && existing.status === "paid_stripe") {
     return { alreadyPaid: true };
   }
 
   const updatePayload = {
     status: "paid_stripe",
+    payment_status: "paid",
     stripe_session_id: session.id,
     paid_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
@@ -482,7 +274,7 @@ async function markOrderPaidInSupabase(orderRef, session) {
       typeof session.amount_total === "number"
         ? roundCurrency(session.amount_total / 100)
         : 0;
-    await syncOrderToSupabase({
+    await syncOrderToSupabase(supabase, {
       order_ref: orderRef,
       customer_name:
         session.metadata?.customer_name || session.customer_details?.name || "Клієнт",
@@ -500,7 +292,6 @@ async function markOrderPaidInSupabase(orderRef, session) {
 
   const isRental =
     existing?.type === "rental" || session.metadata?.is_rental === "true";
-
   if (!isRental) {
     let itemsToDecrement = Array.isArray(existing?.items) ? existing.items : [];
     if (itemsToDecrement.length === 0 && session.metadata?.item_ids) {
@@ -508,16 +299,10 @@ async function markOrderPaidInSupabase(orderRef, session) {
         itemsToDecrement = JSON.parse(session.metadata.item_ids);
       } catch (_) {}
     }
-    await decrementStockForItems(itemsToDecrement);
+    await decrementStockForItems(supabase, itemsToDecrement);
   }
-
   return { alreadyPaid: false };
 }
-
-// =============================================================================
-// STRIPE WEBHOOK (Raw body MUST come before express.json)
-// =============================================================================
-const sentPaidWebhookRefs = new Set();
 
 app.post(
   "/api/stripe-webhook",
@@ -545,66 +330,107 @@ app.post(
         .json({ error: `Webhook signature failed: ${err.message}` });
     }
 
-    if (event.type === "checkout.session.completed") {
-      const session = event.data.object;
-      const orderRef =
-        session.client_reference_id || session.metadata?.order_ref || session.id;
+    if (await isWebhookEventAlreadyProcessed(event.id)) {
+      return res.status(200).json({ received: true, duplicate: true });
+    }
 
-      let dbAlreadyPaid = false;
-      try {
-        const syncRes = await markOrderPaidInSupabase(orderRef, session);
-        dbAlreadyPaid = Boolean(syncRes?.alreadyPaid);
-      } catch (dbErr) {
-        console.error("❌ Помилка оновлення замовлення в Supabase:", dbErr.message);
-      }
+    try {
+      if (event.type === "payment_intent.succeeded") {
+        const paymentIntent = event.data.object;
+        const result = await finalizePaidOrderFromPaymentIntent(
+          supabase,
+          paymentIntent,
+          {
+            sendPaidEmailFn: dispatchPaidNotificationEmail,
+            sentPaidRefs: sentPaidWebhookRefs,
+          }
+        );
+        await recordWebhookEventProcessed(
+          event,
+          paymentIntent.id,
+          result?.order?.order_ref || paymentIntent.metadata?.order_ref || null
+        );
+      } else if (
+        event.type === "payment_intent.payment_failed" ||
+        event.type === "payment_intent.canceled"
+      ) {
+        const paymentIntent = event.data.object;
+        const nextStatus =
+          event.type === "payment_intent.canceled" ? "cancelled" : "payment_failed";
+        const nextPayStatus =
+          event.type === "payment_intent.canceled" ? "cancelled" : "failed";
 
-      if (!dbAlreadyPaid && !sentPaidWebhookRefs.has(orderRef)) {
-        sentPaidWebhookRefs.add(orderRef);
+        if (supabase) {
+          const { error: failUpdErr } = await supabase
+            .from("orders")
+            .update({
+              status: nextStatus,
+              payment_status: nextPayStatus,
+              updated_at: new Date().toISOString(),
+            })
+            .eq("stripe_payment_intent_id", paymentIntent.id)
+            .neq("status", "paid_stripe");
 
-        const amountTotal =
-          typeof session.amount_total === "number"
-            ? Number((session.amount_total / 100).toFixed(2))
-            : 0;
-
-        const paidPayload = {
-          order_ref: orderRef,
-          customer_name:
-            session.metadata?.customer_name ||
-            session.customer_details?.name ||
-            "Клієнт",
-          email:
-            session.customer_details?.email || session.customer_email || "",
-          phone:
-            session.metadata?.phone || session.customer_details?.phone || "",
-          delivery_method:
-            session.metadata?.delivery_method || "Stripe Checkout",
-          payment_method: "stripe",
-          status: "paid_stripe",
-          stage: "pay",
-          total_amount: amountTotal,
-          currency: (session.currency || "cad").toUpperCase(),
-          isRental: session.metadata?.is_rental === "true",
-          type: session.metadata?.is_rental === "true" ? "rental" : "purchase",
-        };
-
-        try {
+          if (failUpdErr && isMissingColumnError(failUpdErr)) {
+            await supabase
+              .from("orders")
+              .update({
+                status: nextStatus,
+                updated_at: new Date().toISOString(),
+              })
+              .eq("order_ref", paymentIntent.metadata?.order_ref || "");
+          }
+        }
+        await recordWebhookEventProcessed(
+          event,
+          paymentIntent.id,
+          paymentIntent.metadata?.order_ref || null
+        );
+      } else if (event.type === "checkout.session.completed") {
+        const session = event.data.object;
+        const orderRef =
+          session.client_reference_id || session.metadata?.order_ref || session.id;
+        const syncRes = await markLegacySessionPaid(orderRef, session);
+        if (!syncRes?.alreadyPaid && !sentPaidWebhookRefs.has(orderRef)) {
+          sentPaidWebhookRefs.add(orderRef);
+          const amountTotal =
+            typeof session.amount_total === "number"
+              ? Number((session.amount_total / 100).toFixed(2))
+              : 0;
           await sendOrderEmail({
             to: payEmail,
             subject: `[Monroe Archive] 💳 (Pay) Оплату підтверджено: #${orderRef} (CA$${amountTotal.toFixed(2)})`,
-            html: renderEmailHtml(paidPayload),
-            text: renderEmailText(paidPayload),
+            html: renderEmailHtml({
+              order_ref: orderRef,
+              customer_name:
+                session.metadata?.customer_name ||
+                session.customer_details?.name ||
+                "Клієнт",
+              email:
+                session.customer_details?.email || session.customer_email || "",
+              phone:
+                session.metadata?.phone || session.customer_details?.phone || "",
+              delivery_method:
+                session.metadata?.delivery_method || "Stripe Checkout",
+              payment_method: "stripe",
+              status: "paid_stripe",
+              stage: "pay",
+              total_amount: amountTotal,
+              currency: (session.currency || "cad").toUpperCase(),
+              isRental: session.metadata?.is_rental === "true",
+              type: session.metadata?.is_rental === "true" ? "rental" : "purchase",
+            }),
+            text: renderEmailText({
+              order_ref: orderRef,
+              total_amount: amountTotal,
+            }),
           });
-          console.log(
-            `✅ Webhook надіслав лист оплати на ${payEmail} для #${orderRef}`
-          );
-        } catch (err) {
-          sentPaidWebhookRefs.delete(orderRef);
-          console.error("❌ Помилка відправки листа з webhook:", err.message);
-          return res
-            .status(500)
-            .json({ error: "Failed to send paid notification email" });
         }
+        await recordWebhookEventProcessed(event, null, orderRef);
       }
+    } catch (procErr) {
+      console.error("❌ Stripe webhook processing error:", procErr.message);
+      return res.status(500).json({ error: "Webhook processing failed" });
     }
 
     return res.status(200).json({ received: true });
@@ -624,7 +450,7 @@ app.use(
 
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 120,
+  max: 240,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: "Too many requests, please try again later." },
@@ -665,12 +491,83 @@ for (const [route, fileName] of pageRoutes) {
 
 // Healthcheck / quick check
 app.get("/api/health", (req, res) => {
+  const cpCfg = getCanadaPostConfig();
   res.json({
     status: "ok",
     stripeConfigured: Boolean(stripe),
     brevoConfigured: Boolean(brevoApiKey),
     supabaseConfigured: Boolean(supabase),
+    canadaPostConfigured: cpCfg.hasCredentials,
+    addressCompleteConfigured: cpCfg.hasAddressComplete,
   });
+});
+
+// =============================================================================
+// CHECKOUT CONFIGURATION & AUTHORITATIVE PRICING ENDPOINTS
+// =============================================================================
+app.get("/api/stripe-config", (req, res) => {
+  res.json({
+    configured: Boolean(stripe),
+    publishableKey: (process.env.STRIPE_PUBLISHABLE_KEY || "").trim() || null,
+  });
+});
+
+app.get("/api/checkout/config", (req, res) => {
+  const cpCfg = getCanadaPostConfig();
+  res.json({
+    stripeConfigured: Boolean(stripe),
+    publishableKey: (process.env.STRIPE_PUBLISHABLE_KEY || "").trim() || null,
+    canadaPostConfigured: cpCfg.hasCredentials,
+    addressCompleteConfigured: cpCfg.hasAddressComplete,
+    showroom: cpCfg.showroom,
+    parcelDefaults: cpCfg.parcelDefaults,
+  });
+});
+
+app.post("/api/checkout/calculate", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const fulfillment = normalizeFulfillmentMethod(body);
+    const hasPostal = Boolean(
+      normalizePostalCode(
+        body.postal_code ||
+          body.shipping_address?.postalCode ||
+          body.shipping_address?.postal_code
+      )
+    );
+
+    const result = await validateAndPriceOrder(supabase, body, {
+      requireShippingRate: fulfillment === "delivery" && hasPostal,
+    });
+
+    if (!result.ok) {
+      return res.status(result.status).json({
+        ok: false,
+        code: result.code || "VALIDATION_ERROR",
+        error: result.error,
+      });
+    }
+
+    return res.json({
+      ok: true,
+      fulfillmentMethod: result.fulfillmentMethod,
+      subtotal: result.subtotal,
+      shippingFee: result.shippingFee,
+      shippingServiceCode: result.shippingServiceCode,
+      shippingServiceName: result.shippingServiceName,
+      estimatedDelivery: result.estimatedDelivery,
+      availableRates: result.availableRates,
+      tax: result.tax,
+      grandTotal: result.grandTotal,
+      parcel: result.parcel,
+    });
+  } catch (err) {
+    console.error("❌ Checkout calculate error:", err.message);
+    return res.status(500).json({
+      ok: false,
+      error: "Could not calculate checkout totals.",
+    });
+  }
 });
 
 // =============================================================================
@@ -678,9 +575,13 @@ app.get("/api/health", (req, res) => {
 // =============================================================================
 app.post("/api/check-availability", async (req, res) => {
   try {
-    const result = await validateAndPriceOrder(req.body || {});
+    const result = await validateAndPriceOrder(supabase, req.body || {}, {
+      requireShippingRate: false,
+    });
     if (!result.ok) {
-      return res.status(result.status).json({ available: false, error: result.error });
+      return res
+        .status(result.status)
+        .json({ available: false, error: result.error });
     }
     return res.json({
       available: true,
@@ -691,134 +592,700 @@ app.post("/api/check-availability", async (req, res) => {
     });
   } catch (err) {
     console.error("❌ Availability check error:", err.message);
-    return res.status(500).json({ available: false, error: "Could not verify availability." });
+    return res
+      .status(500)
+      .json({ available: false, error: "Could not verify availability." });
   }
 });
 
 // =============================================================================
-// CANADA POST API (Post Office Locator & Shipping Rates)
+// CANADA POST API (Rating, Post Office Locator) & ADDRESS AUTOCOMPLETE
 // =============================================================================
 app.get("/api/canada-post/post-offices", async (req, res) => {
   try {
-    const city = req.query.city || "";
     const postalCode = req.query.postalCode || "";
     const max = Number(req.query.max) || 12;
-    const result = await findPostOffices({ city, postalCode, max });
+    const result = await findPostOffices({ postalCode, max });
     return res.json({ ok: true, ...result });
   } catch (err) {
-    return res.status(400).json({ ok: false, error: err.message || "Could not find post offices." });
+    return res.status(err.statusCode || 400).json({
+      ok: false,
+      code: err.code || "CANADA_POST_ERROR",
+      error: err.message || "Could not find post offices.",
+    });
   }
 });
 
 app.post("/api/canada-post/rates", async (req, res) => {
   try {
-    const { postalCode, weightKg, serviceCode } = req.body || {};
+    const { postalCode, weightKg, serviceCode, items } = req.body || {};
+    let parcelWeight = weightKg;
+    let parcelDimensions = null;
+
+    if (Array.isArray(items) && items.length > 0 && supabase) {
+      const ids = items.map((i) => i && i.id).filter(Boolean);
+      const productsMap = await fetchProductsByIds(supabase, ids);
+      const parcel = calculateParcelSpecs(items, productsMap);
+      parcelWeight = parcel.weightKg;
+      parcelDimensions = parcel.dimensions;
+    }
+
     const result = await getShippingRates({
       destinationPostal: postalCode,
-      weightKg,
+      weightKg: parcelWeight,
+      dimensions: parcelDimensions,
       serviceCode,
     });
     return res.json({ ok: true, ...result });
   } catch (err) {
-    return res.status(400).json({ ok: false, error: err.message || "Could not calculate shipping rates." });
+    return res.status(err.statusCode || 400).json({
+      ok: false,
+      code: err.code || "CANADA_POST_ERROR",
+      error: err.message || "Could not calculate shipping rates.",
+    });
+  }
+});
+
+app.get("/api/address-autocomplete/find", async (req, res) => {
+  try {
+    const searchTerm = req.query.q || req.query.searchTerm || "";
+    const lastId = req.query.lastId || "";
+    const result = await findAddressSuggestions({ searchTerm, lastId });
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({
+      ok: false,
+      code: err.code || "ADDRESS_AUTOCOMPLETE_ERROR",
+      error: err.message || "Address autocomplete unavailable.",
+    });
+  }
+});
+
+app.get("/api/address-autocomplete/retrieve", async (req, res) => {
+  try {
+    const id = req.query.id || "";
+    const result = await retrieveAddressDetails({ id });
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({
+      ok: false,
+      code: err.code || "ADDRESS_AUTOCOMPLETE_ERROR",
+      error: err.message || "Could not retrieve address details.",
+    });
   }
 });
 
 // =============================================================================
-// ORDERS API (Server-side validation + Supabase persistence + Stock decrement)
+// HELPER: BUILD NORMALIZED ORDER RECORD FROM VALIDATED INPUT
+// =============================================================================
+function buildOrderRecord({ body, pricingResult, orderRef, paymentMethod, paymentStatus, orderStatus, legacyStatus, paymentIntentId = null }) {
+  const cpCfg = getCanadaPostConfig();
+  const fulfillment = pricingResult.fulfillmentMethod;
+  const firstName = String(body.first_name || "").trim().slice(0, 80);
+  const lastName = String(body.last_name || "").trim().slice(0, 80);
+  const customerName =
+    String(
+      body.customer_name || [firstName, lastName].filter(Boolean).join(" ") || ""
+    )
+      .trim()
+      .slice(0, 120) || null;
+
+  const email = String(body.email || body.customer_email || "")
+    .trim()
+    .slice(0, 160);
+  const phone = String(body.phone || body.customer_phone || "")
+    .trim()
+    .slice(0, 30);
+
+  let shippingAddress = null;
+  let branchOrAddress = null;
+  let city = null;
+  let postalCode = null;
+
+  if (fulfillment === "pickup") {
+    branchOrAddress = `${cpCfg.showroom.name} — ${cpCfg.showroom.address}, ${cpCfg.showroom.city}, ${cpCfg.showroom.province} ${cpCfg.showroom.postalCode}`;
+    city = cpCfg.showroom.city;
+    postalCode = cpCfg.showroom.postalCode;
+    shippingAddress = {
+      street: cpCfg.showroom.address,
+      city: cpCfg.showroom.city,
+      province: cpCfg.showroom.province,
+      postalCode: cpCfg.showroom.postalCode,
+      country: "CA",
+      pickupLocation: cpCfg.showroom.name,
+    };
+  } else {
+    const rawAddr = body.shipping_address || {};
+    const street = String(rawAddr.street || body.address || "").trim().slice(0, 200);
+    const unit = String(rawAddr.unit || body.unit || "").trim().slice(0, 60);
+    city = String(rawAddr.city || body.city || "").trim().slice(0, 100);
+    const rawPostal = String(rawAddr.postalCode || body.postal_code || "").trim();
+    postalCode = formatPostalCode(rawPostal) || rawPostal.toUpperCase().slice(0, 16);
+
+    shippingAddress = {
+      street,
+      unit: unit || null,
+      city,
+      province: pricingResult.tax.province,
+      postalCode,
+      country: "CA",
+    };
+
+    branchOrAddress = [
+      street,
+      unit,
+      city,
+      pricingResult.tax.province,
+      postalCode,
+      "Canada",
+    ]
+      .filter(Boolean)
+      .join(", ")
+      .slice(0, 300);
+  }
+
+  return {
+    order_ref: orderRef,
+    order_number: orderRef,
+    first_name: firstName || null,
+    last_name: lastName || null,
+    customer_name: customerName,
+    phone: phone || null,
+    email: email || null,
+    social_handle: body.social_handle
+      ? String(body.social_handle).trim().slice(0, 100)
+      : null,
+    fulfillment_method: fulfillment,
+    delivery_method:
+      body.delivery_method ||
+      (fulfillment === "pickup" ? "showroom_pickup" : "canada_post"),
+    shipping_address: shippingAddress,
+    shipping_service_code: pricingResult.shippingServiceCode,
+    shipping_service_name: pricingResult.shippingServiceName,
+    estimated_delivery: pricingResult.estimatedDelivery,
+    shipping_fee: pricingResult.shippingFee,
+    tax_amount: pricingResult.tax.amount,
+    tax_label: pricingResult.tax.label,
+    province: pricingResult.tax.province,
+    city: city || null,
+    postal_code: postalCode || null,
+    branch_or_address: branchOrAddress || null,
+    canada_post_office_id: body.canada_post_office_id
+      ? String(body.canada_post_office_id).slice(0, 64)
+      : null,
+    canada_post_office_name: body.canada_post_office_name
+      ? String(body.canada_post_office_name).slice(0, 160)
+      : null,
+    payment_method: paymentMethod,
+    payment_status: paymentStatus,
+    order_status: orderStatus,
+    status: legacyStatus,
+    stripe_payment_intent_id: paymentIntentId,
+    notes: body.notes ? String(body.notes).trim().slice(0, 1000) : null,
+    items: pricingResult.verifiedItems,
+    subtotal_amount: pricingResult.subtotal,
+    total_amount: pricingResult.grandTotal,
+    currency: "CAD",
+    isRental: Boolean(body.isRental),
+    type: body.isRental ? "rental" : "purchase",
+    rental_details: body.rental_details || null,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+// =============================================================================
+// CUSTOM ON-SITE STRIPE PAYMENT INTENTS (No hosted redirect)
+// =============================================================================
+app.post("/api/create-payment-intent", async (req, res) => {
+  try {
+    if (!stripe) {
+      return res.status(503).json({
+        ok: false,
+        error:
+          "Stripe is not configured yet. Please add a valid STRIPE_SECRET_KEY to .env.",
+      });
+    }
+
+    const body = req.body || {};
+    const firstName = String(body.first_name || "").trim();
+    const lastName = String(body.last_name || "").trim();
+    const fullName = String(
+      body.customer_name || [firstName, lastName].filter(Boolean).join(" ")
+    ).trim();
+    const email = String(body.email || body.customer_email || "").trim();
+    const phone = String(body.phone || body.customer_phone || "").trim();
+
+    if (!fullName || fullName.length < 2) {
+      return res.status(400).json({
+        ok: false,
+        error: "Please enter your first and last name.",
+      });
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      return res.status(400).json({
+        ok: false,
+        error: "Please enter a valid email address.",
+      });
+    }
+    if (!phone || phone.replace(/\D/g, "").length < 10) {
+      return res.status(400).json({
+        ok: false,
+        error: "Please enter a valid phone number.",
+      });
+    }
+
+    const fulfillment = normalizeFulfillmentMethod(body);
+    if (fulfillment === "delivery") {
+      const addr = body.shipping_address || {};
+      const street = String(addr.street || body.address || "").trim();
+      const city = String(addr.city || body.city || "").trim();
+      if (!street || street.length < 3 || !city || city.length < 2) {
+        return res.status(400).json({
+          ok: false,
+          error: "Please enter your complete street address and city for delivery.",
+        });
+      }
+    }
+
+    const orderRef =
+      String(body.order_ref || "").trim().slice(0, 64) ||
+      generateOrderRef(Boolean(body.isRental));
+
+    const pricingResult = await validateAndPriceOrder(
+      supabase,
+      {
+        ...body,
+        order_ref: orderRef,
+      },
+      { requireShippingRate: true }
+    );
+
+    if (!pricingResult.ok) {
+      return res.status(pricingResult.status).json({
+        ok: false,
+        code: pricingResult.code,
+        error: pricingResult.error,
+      });
+    }
+
+    const amountCents = Math.round(pricingResult.grandTotal * 100);
+    if (amountCents < 50) {
+      return res.status(400).json({
+        ok: false,
+        error: "Order total must be at least CA$0.50.",
+      });
+    }
+
+    const compactItems = pricingResult.verifiedItems.map((i) => ({
+      id: i.id,
+      title: i.title,
+      price: i.price,
+      quantity: i.quantity,
+      selected_size: i.selected_size || null,
+    }));
+
+    const idempotencyKey =
+      typeof body.idempotency_key === "string" && body.idempotency_key.trim()
+        ? body.idempotency_key.trim().slice(0, 128)
+        : `pi_${orderRef}_${amountCents}`;
+
+    const paymentIntent = await stripe.paymentIntents.create(
+      {
+        amount: amountCents,
+        currency: "cad",
+        automatic_payment_methods: { enabled: true },
+        receipt_email: email,
+        description: `Monroe Closet Studio — ${orderRef}`,
+        metadata: {
+          order_ref: orderRef,
+          customer_name: fullName.slice(0, 120),
+          email: email.slice(0, 160),
+          phone: phone.slice(0, 30),
+          fulfillment_method: pricingResult.fulfillmentMethod,
+          delivery_method: String(
+            body.delivery_method || pricingResult.fulfillmentMethod
+          ),
+          shipping_service_code: String(
+            pricingResult.shippingServiceCode || ""
+          ),
+          shipping_service_name: String(
+            pricingResult.shippingServiceName || ""
+          ).slice(0, 120),
+          province: pricingResult.tax.province,
+          is_rental: String(Boolean(body.isRental)),
+          item_ids: JSON.stringify(compactItems).slice(0, 480),
+        },
+      },
+      { idempotencyKey }
+    );
+
+    const orderRecord = buildOrderRecord({
+      body: { ...body, customer_name: fullName, email, phone },
+      pricingResult,
+      orderRef,
+      paymentMethod: "stripe",
+      paymentStatus: "pending",
+      orderStatus: "pending",
+      legacyStatus: "pending_payment",
+      paymentIntentId: paymentIntent.id,
+    });
+
+    await syncOrderToSupabase(supabase, orderRecord);
+
+    return res.json({
+      ok: true,
+      clientSecret: paymentIntent.client_secret,
+      paymentIntentId: paymentIntent.id,
+      orderRef,
+      pricing: {
+        subtotal: pricingResult.subtotal,
+        shippingFee: pricingResult.shippingFee,
+        shippingServiceCode: pricingResult.shippingServiceCode,
+        shippingServiceName: pricingResult.shippingServiceName,
+        estimatedDelivery: pricingResult.estimatedDelivery,
+        tax: pricingResult.tax,
+        grandTotal: pricingResult.grandTotal,
+      },
+    });
+  } catch (err) {
+    console.error("❌ Create PaymentIntent error:", err);
+    return res.status(500).json({
+      ok: false,
+      error: err.message || "Could not initialize Stripe payment.",
+    });
+  }
+});
+
+app.post("/api/confirm-payment", async (req, res) => {
+  try {
+    if (!stripe) {
+      return res.status(503).json({
+        ok: false,
+        error: "Stripe is not configured.",
+      });
+    }
+
+    const { payment_intent_id } = req.body || {};
+    if (!payment_intent_id || typeof payment_intent_id !== "string") {
+      return res.status(400).json({
+        ok: false,
+        error: "Missing payment_intent_id.",
+      });
+    }
+
+    const paymentIntent = await stripe.paymentIntents.retrieve(
+      payment_intent_id.trim()
+    );
+
+    if (paymentIntent.status === "processing") {
+      return res.json({
+        ok: true,
+        pending: true,
+        status: paymentIntent.status,
+        orderRef: paymentIntent.metadata?.order_ref || null,
+      });
+    }
+
+    if (paymentIntent.status !== "succeeded") {
+      return res.status(400).json({
+        ok: false,
+        status: paymentIntent.status,
+        error:
+          paymentIntent.last_payment_error?.message ||
+          "Payment has not been completed.",
+      });
+    }
+
+    const result = await finalizePaidOrderFromPaymentIntent(
+      supabase,
+      paymentIntent,
+      {
+        sendPaidEmailFn: dispatchPaidNotificationEmail,
+        sentPaidRefs: sentPaidWebhookRefs,
+      }
+    );
+
+    return res.json({
+      ok: true,
+      alreadyPaid: result.alreadyPaid,
+      order: sanitizeOrderForCustomer(result.order),
+    });
+  } catch (err) {
+    console.error("❌ Confirm payment error:", err.message);
+    return res.status(500).json({
+      ok: false,
+      error: err.message || "Could not verify payment status.",
+    });
+  }
+});
+
+// =============================================================================
+// ORDERS API (Cash on Delivery & Rental Reservations — no premature shipment!)
 // =============================================================================
 app.post("/api/orders", async (req, res) => {
   try {
     const body = req.body || {};
-    const pricingResult = await validateAndPriceOrder({
-      items: body.items,
-      isRental: Boolean(body.isRental),
-      rentalStartDate: body.rental_details?.startDate,
-      rentalEndDate: body.rental_details?.endDate,
-      delivery_method: body.delivery_method,
-      province: body.province,
-      postal_code: body.postal_code,
-      order_ref: body.order_ref,
-    });
+    const paymentMethod = String(body.payment_method || "cash_on_delivery").trim();
+    const isCod =
+      paymentMethod === "cash_on_delivery" || paymentMethod === "cod";
+
+    const pricingResult = await validateAndPriceOrder(
+      supabase,
+      {
+        ...body,
+        rentalStartDate: body.rentalStartDate || body.rental_details?.startDate,
+        rentalEndDate: body.rentalEndDate || body.rental_details?.endDate,
+      },
+      { requireShippingRate: true }
+    );
 
     if (!pricingResult.ok) {
       return res.status(pricingResult.status).json({ error: pricingResult.error });
     }
 
-    const paymentMethod = String(body.payment_method || "stripe").trim();
-    const isCod = paymentMethod === "cash_on_delivery" || paymentMethod === "cod";
-    const orderRef = String(body.order_ref || `MCS-CA-${Date.now()}`).slice(0, 64);
+    const orderRef = String(
+      body.order_ref || generateOrderRef(Boolean(body.isRental))
+    ).slice(0, 64);
 
-    const isCanadaPost = String(body.delivery_method || "").startsWith("canada_post_");
-    const serviceCode = body.delivery_method === "canada_post_xpresspost" || body.delivery_method === "canada_post_returnable"
-      ? "DOM.XP"
-      : "DOM.EP";
-    const shipment = isCanadaPost
-      ? createShipment({
-          orderRef,
-          officeId: body.canada_post_office_id || null,
-          serviceCode,
-        })
-      : null;
+    const orderRecord = buildOrderRecord({
+      body,
+      pricingResult,
+      orderRef,
+      paymentMethod,
+      paymentStatus: isCod ? "cod_pending" : "pending",
+      orderStatus: isCod
+        ? pricingResult.fulfillmentMethod === "pickup"
+          ? "ready_for_pickup"
+          : "confirmed"
+        : "pending",
+      legacyStatus: isCod ? "confirmed_cod" : "pending_payment",
+    });
 
-    const officeName = body.canada_post_office_name ? String(body.canada_post_office_name).slice(0, 160) : null;
-    const rawAddress = body.branch_or_address ? String(body.branch_or_address).slice(0, 300) : "";
-    const resolvedBranchOrAddress = officeName && !rawAddress.includes(officeName)
-      ? `${officeName}${rawAddress ? ` (${rawAddress})` : ""}`.slice(0, 300)
-      : (rawAddress || null);
-
-    const rawNotes = body.notes ? String(body.notes) : "";
-    const trackingNote = shipment ? `[Canada Post Tracking: ${shipment.trackingNumber}]` : "";
-    const resolvedNotes = [rawNotes, trackingNote].filter(Boolean).join(" | ").slice(0, 1000) || null;
-
-    const orderRecord = {
-      order_ref: orderRef,
-      customer_name: body.customer_name ? String(body.customer_name).slice(0, 120) : null,
-      phone: body.phone ? String(body.phone).slice(0, 30) : null,
-      email: body.email ? String(body.email).slice(0, 160) : null,
-      social_handle: body.social_handle ? String(body.social_handle).slice(0, 100) : null,
-      delivery_method: body.delivery_method || null,
-      shipping_fee: pricingResult.shippingFee,
-      tax_amount: pricingResult.tax.amount,
-      tax_label: pricingResult.tax.label,
-      province: pricingResult.tax.province,
-      city: body.city ? String(body.city).slice(0, 100) : null,
-      branch_or_address: resolvedBranchOrAddress,
-      canada_post_office_id: body.canada_post_office_id ? String(body.canada_post_office_id).slice(0, 64) : null,
-      canada_post_office_name: officeName,
-      tracking_number: shipment ? shipment.trackingNumber : null,
-      tracking_url: shipment ? shipment.trackingUrl : null,
-      payment_method: paymentMethod,
-      notes: resolvedNotes,
-      items: pricingResult.verifiedItems,
-      subtotal_amount: pricingResult.subtotal,
-      total_amount: pricingResult.grandTotal,
-      currency: "CAD",
-      status: isCod ? "confirmed_cod" : "pending_payment",
-      isRental: Boolean(body.isRental),
-      type: body.isRental ? "rental" : "purchase",
-      rental_details: body.rental_details || null,
-    };
-
-    const syncRes = await syncOrderToSupabase(orderRecord);
+    const syncRes = await syncOrderToSupabase(supabase, orderRecord);
 
     if (isCod && !body.isRental) {
-      await decrementStockForItems(pricingResult.verifiedItems);
+      await decrementStockForItems(supabase, pricingResult.verifiedItems);
     }
 
     return res.status(201).json({
       status: "OK",
       synced: !syncRes?.skipped,
-      order: orderRecord,
+      order: sanitizeOrderForCustomer(orderRecord),
     });
   } catch (err) {
     console.error("❌ Order creation error:", err.message);
-    return res.status(500).json({ error: err.message || "Failed to create order." });
+    return res
+      .status(500)
+      .json({ error: err.message || "Failed to create order." });
+  }
+});
+
+// Customer-facing Order & Tracking lookup (requires matching order number + email)
+app.get("/api/orders/lookup", async (req, res) => {
+  try {
+    if (!supabase) {
+      return res.status(503).json({ ok: false, error: "Database unavailable." });
+    }
+
+    const orderNumber = String(
+      req.query.orderNumber || req.query.order_ref || ""
+    ).trim();
+    const email = String(req.query.email || "").trim().toLowerCase();
+
+    if (!orderNumber || !email) {
+      return res.status(400).json({
+        ok: false,
+        error: "Both orderNumber and email are required.",
+      });
+    }
+
+    const { data: order, error } = await supabase
+      .from("orders")
+      .select("*")
+      .eq("order_ref", orderNumber)
+      .maybeSingle();
+
+    if (error) {
+      return res.status(500).json({ ok: false, error: error.message });
+    }
+    if (!order || String(order.email || "").trim().toLowerCase() !== email) {
+      return res.status(404).json({
+        ok: false,
+        error: "No matching order found for that order number and email.",
+      });
+    }
+
+    const trackingSummary =
+      order.fulfillment_method === "delivery" || order.tracking_number
+        ? await fetchTrackingForOrder(order)
+        : null;
+
+    return res.json({
+      ok: true,
+      order: sanitizeOrderForCustomer(order, trackingSummary),
+    });
+  } catch (err) {
+    console.error("❌ Order lookup error:", err.message);
+    return res.status(500).json({ ok: false, error: "Could not look up order." });
   }
 });
 
 // =============================================================================
-// STRIPE CHECKOUT SESSION API (Server-verified CAD pricing, shipping & taxes)
+// PROTECTED ADMIN API (Ready to integrate with existing Monroe Closet Admin Panel)
+// =============================================================================
+function requireAdminAuth(req, res, next) {
+  const configuredToken = (process.env.ADMIN_API_TOKEN || "").trim();
+  if (!configuredToken) {
+    return res.status(503).json({
+      ok: false,
+      code: "ADMIN_TOKEN_NOT_CONFIGURED",
+      error: "ADMIN_API_TOKEN is not configured on the server.",
+    });
+  }
+
+  const authHeader = String(req.headers.authorization || "");
+  const supplied = authHeader.startsWith("Bearer ")
+    ? authHeader.slice(7).trim()
+    : String(req.headers["x-admin-token"] || "").trim();
+
+  const expectedBuf = Buffer.from(configuredToken, "utf8");
+  const suppliedBuf = Buffer.from(supplied, "utf8");
+
+  if (
+    !supplied ||
+    expectedBuf.length !== suppliedBuf.length ||
+    !crypto.timingSafeEqual(expectedBuf, suppliedBuf)
+  ) {
+    return res.status(401).json({ ok: false, error: "Unauthorized" });
+  }
+  return next();
+}
+
+const VALID_ORDER_STATUSES = new Set([
+  "pending",
+  "confirmed",
+  "ready_for_pickup",
+  "ready_to_ship",
+  "shipped",
+  "delivered",
+  "picked_up",
+  "cancelled",
+]);
+
+app.get("/api/admin/orders", requireAdminAuth, async (req, res) => {
+  try {
+    if (!supabase) {
+      return res.status(503).json({ ok: false, error: "Supabase unavailable." });
+    }
+    let query = supabase
+      .from("orders")
+      .select("*")
+      .order("created_at", { ascending: false })
+      .limit(200);
+
+    if (req.query.fulfillment_method) {
+      query = query.eq("fulfillment_method", String(req.query.fulfillment_method));
+    }
+    if (req.query.order_status) {
+      query = query.eq("order_status", String(req.query.order_status));
+    }
+    if (req.query.payment_status) {
+      query = query.eq("payment_status", String(req.query.payment_status));
+    }
+
+    const { data, error } = await query;
+    if (error) throw new Error(error.message);
+    return res.json({ ok: true, orders: data || [] });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get("/api/admin/orders/:orderRef", requireAdminAuth, async (req, res) => {
+  try {
+    if (!supabase) {
+      return res.status(503).json({ ok: false, error: "Supabase unavailable." });
+    }
+    const orderRef = String(req.params.orderRef || "").trim();
+    const { data: order, error } = await supabase
+      .from("orders")
+      .select("*")
+      .eq("order_ref", orderRef)
+      .maybeSingle();
+
+    if (error) throw new Error(error.message);
+    if (!order) return res.status(404).json({ ok: false, error: "Order not found." });
+
+    let orderItems = [];
+    let shipments = [];
+    try {
+      const itemsRes = await supabase
+        .from("order_items")
+        .select("*")
+        .eq("order_id", order.id);
+      if (!itemsRes.error) orderItems = itemsRes.data || [];
+      const shipRes = await supabase
+        .from("shipments")
+        .select("*")
+        .eq("order_id", order.id)
+        .order("created_at", { ascending: false });
+      if (!shipRes.error) shipments = shipRes.data || [];
+    } catch (_) {}
+
+    return res.json({ ok: true, order, orderItems, shipments });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.patch("/api/admin/orders/:orderRef/status", requireAdminAuth, async (req, res) => {
+  try {
+    if (!supabase) {
+      return res.status(503).json({ ok: false, error: "Supabase unavailable." });
+    }
+    const orderRef = String(req.params.orderRef || "").trim();
+    const nextStatus = String(req.body?.order_status || "").trim();
+    if (!VALID_ORDER_STATUSES.has(nextStatus)) {
+      return res.status(400).json({
+        ok: false,
+        error: `Invalid order_status. Allowed: ${[...VALID_ORDER_STATUSES].join(", ")}`,
+      });
+    }
+
+    const { data, error } = await supabase
+      .from("orders")
+      .update({
+        order_status: nextStatus,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("order_ref", orderRef)
+      .select()
+      .maybeSingle();
+
+    if (error) throw new Error(error.message);
+    if (!data) return res.status(404).json({ ok: false, error: "Order not found." });
+    return res.json({ ok: true, order: data });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post("/api/admin/orders/:orderRef/dispatch", requireAdminAuth, async (req, res) => {
+  try {
+    const orderRef = String(req.params.orderRef || "").trim();
+    const result = await dispatchOrderShipment(supabase, orderRef);
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      ok: false,
+      code: err.code || "DISPATCH_ERROR",
+      error: err.message,
+    });
+  }
+});
+
+// =============================================================================
+// LEGACY STRIPE CHECKOUT SESSION API (Preserved for backwards compatibility)
 // =============================================================================
 app.post("/api/create-checkout-session", async (req, res) => {
   try {
@@ -844,16 +1311,20 @@ app.post("/api/create-checkout-session", async (req, res) => {
       metadata = {},
     } = req.body || {};
 
-    const pricingResult = await validateAndPriceOrder({
-      items,
-      isRental: Boolean(isRental),
-      rentalStartDate,
-      rentalEndDate,
-      delivery_method,
-      province,
-      postal_code,
-      order_ref,
-    });
+    const pricingResult = await validateAndPriceOrder(
+      supabase,
+      {
+        items,
+        isRental: Boolean(isRental),
+        rentalStartDate,
+        rentalEndDate,
+        delivery_method,
+        province,
+        postal_code,
+        order_ref,
+      },
+      { requireShippingRate: true }
+    );
 
     if (!pricingResult.ok) {
       return res.status(pricingResult.status).json({ error: pricingResult.error });
@@ -864,7 +1335,8 @@ app.post("/api/create-checkout-session", async (req, res) => {
         currency: "cad",
         product_data: {
           name: `${item.brand ? `${item.brand} — ` : ""}${item.title || "Archival piece"}`,
-          images: item.image && /^https?:\/\//i.test(item.image) ? [item.image] : [],
+          images:
+            item.image && /^https?:\/\//i.test(item.image) ? [item.image] : [],
         },
         unit_amount: Math.max(50, Math.round(item.price * 100)),
       },
@@ -876,7 +1348,7 @@ app.post("/api/create-checkout-session", async (req, res) => {
         price_data: {
           currency: "cad",
           product_data: {
-            name: `Shipping (${delivery_method || "Courier"})`,
+            name: `Shipping (${pricingResult.shippingServiceName || delivery_method || "Courier"})`,
           },
           unit_amount: Math.round(pricingResult.shippingFee * 100),
         },
@@ -953,13 +1425,6 @@ app.post("/api/create-checkout-session", async (req, res) => {
   }
 });
 
-app.get("/api/stripe-config", (req, res) => {
-  res.json({
-    configured: Boolean(stripe),
-    publishableKey: (process.env.STRIPE_PUBLISHABLE_KEY || "").trim() || null,
-  });
-});
-
 // =============================================================================
 // ORDER NOTIFICATIONS (Brevo API — rate limited)
 // =============================================================================
@@ -978,10 +1443,11 @@ async function handleSendOrderEmail(orderData, res, explicitStage = "") {
 
     const isRental = Boolean(
       orderData.isRental ||
-      orderData.type === "rental" ||
-      orderData.rental_details
+        orderData.type === "rental" ||
+        orderData.rental_details
     );
-    const orderRef = orderData.order_ref || orderData.orderRef || orderData.ref || "MCS-CA";
+    const orderRef =
+      orderData.order_ref || orderData.orderRef || orderData.ref || "MCS-CA";
     const customer = orderData.customer_name || orderData.name || "Клієнт";
     const totalAmount = orderData.total_amount ?? orderData.totalAmount ?? "";
     const totalFormatted =
@@ -1001,10 +1467,6 @@ async function handleSendOrderEmail(orderData, res, explicitStage = "") {
     const htmlBody = renderEmailHtml(payloadForTemplate);
     const textBody = renderEmailText(payloadForTemplate);
 
-    console.log(
-      `📩 Відправка email [${stageLabel}] на ${recipientEmail} для замовлення #${orderRef} (${isRental ? "ОРЕНДА" : "КУПІВЛЯ"})...`
-    );
-
     const info = await sendOrderEmail({
       to: recipientEmail,
       subject,
@@ -1022,7 +1484,6 @@ async function handleSendOrderEmail(orderData, res, explicitStage = "") {
       });
     }
 
-    console.log("✅ Email успішно надіслано через Brevo! Message ID:", info?.messageId || "");
     return res.status(200).json({
       status: "OK",
       stage,
@@ -1041,7 +1502,8 @@ async function handleSendOrderEmail(orderData, res, explicitStage = "") {
 
 app.post("/api/send-order-email", emailLimiter, async (req, res) => {
   const body = req.body || {};
-  const orderData = body.order && typeof body.order === "object" ? body.order : body;
+  const orderData =
+    body.order && typeof body.order === "object" ? body.order : body;
   if (!orderData || typeof orderData !== "object") {
     return res.status(400).json({ error: "No order payload provided" });
   }
@@ -1050,7 +1512,6 @@ app.post("/api/send-order-email", emailLimiter, async (req, res) => {
 });
 
 app.post("/send", emailLimiter, async (req, res) => {
-  console.log("📩 Запит /send отримано");
   const payload = req.body || {};
   const explicitStage = payload.stage || payload.action || payload.event || "";
 
@@ -1069,11 +1530,12 @@ app.post("/send", emailLimiter, async (req, res) => {
       text: renderEmailText(message),
     });
 
-    console.log("✅ Brevo response:", info?.messageId || "OK");
     return res.status(200).json({
       status: "OK",
       recipient: recipientEmail,
-      message: info?.skipped ? "Email skipped (no BREVO_API_KEY)" : "Email sent via Brevo",
+      message: info?.skipped
+        ? "Email skipped (no BREVO_API_KEY)"
+        : "Email sent via Brevo",
       messageId: info?.messageId || null,
     });
   } catch (error) {

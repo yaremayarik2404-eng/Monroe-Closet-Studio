@@ -22,6 +22,7 @@ function renderPaidEmailHtml(order = {}) {
   const email = escapeHtml(order.email || "Не вказано");
   const total = formatCad(order.total_amount ?? order.totalAmount ?? 0);
   const shippingFee = Number(order.shipping_fee ?? order.shippingFee ?? 0) || 0;
+  const shippingService = escapeHtml(order.shipping_service_name || order.delivery_method || "");
   const officeName = escapeHtml(order.canada_post_office_name || "");
   const trackingNumber = escapeHtml(order.tracking_number || "");
   const trackingUrl = order.tracking_url || "";
@@ -32,7 +33,7 @@ function renderPaidEmailHtml(order = {}) {
       (item) => `
       <tr>
         <td style="padding:10px 0;border-bottom:1px solid #262626;color:#f5f5f5;">
-          ${escapeHtml(item.brand ? `${item.brand} — ` : "")}${escapeHtml(item.title || "Archival piece")} × ${Number(item.quantity) || 1}
+          ${escapeHtml(item.brand ? `${item.brand} — ` : "")}${escapeHtml(item.title || "Archival piece")}${item.selected_size ? ` (${escapeHtml(item.selected_size)})` : ""} × ${Number(item.quantity) || 1}
         </td>
         <td align="right" style="padding:10px 0;border-bottom:1px solid #262626;color:#d4af37;font-weight:600;">
           ${formatCad((Number(item.price) || 0) * (Number(item.quantity) || 1))}
@@ -56,6 +57,7 @@ function renderPaidEmailHtml(order = {}) {
     <p style="margin:0 0 6px;color:#cccccc;"><strong>Клієнт:</strong> ${customerName}</p>
     <p style="margin:0 0 12px;color:#cccccc;"><strong>Email:</strong> ${email}</p>
     <div style="margin:0 0 18px;padding:12px 14px;background:#1f1f1f;border:1px solid #2e2e2e;font-size:13px;line-height:1.7;color:#dddddd;">
+      ${shippingService ? `<div><strong>Спосіб отримання:</strong> ${shippingService}</div>` : ""}
       <div><strong>Доставка:</strong> ${shippingFee > 0 ? formatCad(shippingFee) : "Безкоштовно"}</div>
       ${officeName ? `<div><strong>Відділення Canada Post:</strong> ${officeName}</div>` : ""}
       ${trackingNumber ? `<div><strong>Трекінг-номер:</strong> ${trackingNumber}${trackingUrl ? ` — <a href="${escapeHtml(trackingUrl)}" target="_blank" style="color:#d4af37;">Відстежити ↗</a>` : ""}</div>` : ""}
