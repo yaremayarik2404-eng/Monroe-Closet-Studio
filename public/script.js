@@ -209,6 +209,24 @@ function getCurrencySymbol() {
   return ` ${cur}`;
 }
 
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function sanitizeImageUrl(url) {
+  if (!url || typeof url !== "string") return "img/Monreo.png";
+  const trimmed = url.trim();
+  if (/^(https?:\/\/|\/|\.\/|\.\.\/|data:image\/|img\/)/i.test(trimmed)) {
+    return trimmed;
+  }
+  return "img/Monreo.png";
+}
+
 function formatPrice(amount) {
   const sym = getCurrencySymbol();
   const num = Number(amount) || 0;
@@ -254,6 +272,38 @@ function closeCartDrawer() {
   }
 }
 
+function isRentalOnly(item) {
+  return Boolean(item && (item.rentalOnly || (item.rentalAvailable && (!item.price || Number(item.price) <= 0))));
+}
+
+function getDisplayRentalFee(item) {
+  return item?.rentalPrice || Math.max(120, Math.round((Number(item?.price) || 400) * 0.25));
+}
+
+function hasSaleDiscount(item) {
+  return Boolean(
+    item &&
+    !isRentalOnly(item) &&
+    Number(item.compareAtPrice) > Number(item.price) &&
+    Number(item.price) > 0
+  );
+}
+
+function renderSaleBadgeHtml(item) {
+  if (!item || isProductSold(item) || !hasSaleDiscount(item)) return "";
+  return `<div class="sale-badge-ribbon">Sale</div>`;
+}
+
+function formatCardPriceLabel(item) {
+  if (isRentalOnly(item)) {
+    return `Rent from ${formatPrice(getDisplayRentalFee(item))} / 3 Days`;
+  }
+  if (hasSaleDiscount(item)) {
+    return `${formatPrice(item.price)} <span class="meta-compare-price">${formatPrice(item.compareAtPrice)}</span>`;
+  }
+  return formatPrice(item.price);
+}
+
 async function addToCart(productId, qty = 1) {
   const product = typeof window.getProductById === "function"
     ? window.getProductById(productId)
@@ -263,6 +313,10 @@ async function addToCart(productId, qty = 1) {
   const availableStock = product.stock !== undefined && product.stock !== null ? Number(product.stock) : 1;
   if (product.isSold || availableStock <= 0) {
     showToast("This archival piece is currently sold out.");
+    return;
+  }
+  if (isRentalOnly(product)) {
+    showToast("This archival piece is available for rental only.");
     return;
   }
 
@@ -281,6 +335,23 @@ async function addToCart(productId, qty = 1) {
 }
 
 async function updateCartQty(productId, delta) {
+  if (delta > 0) {
+    const existing = studioCart.find(item => String(item.id) === String(productId));
+    const product = typeof window.getProductById === "function"
+      ? window.getProductById(productId)
+      : getStudioProducts().find(p => String(p.id) === String(productId));
+    const availableStock = product && product.stock !== undefined && product.stock !== null
+      ? Number(product.stock)
+      : 1;
+    if (product && (isProductSold(product) || availableStock <= 0)) {
+      showToast("This archival piece is currently sold out.");
+      return;
+    }
+    if (existing && existing.quantity + delta > availableStock) {
+      showToast(`Only ${availableStock} unit(s) available in archive.`);
+      return;
+    }
+  }
   if (typeof window.updateCartItemQtyInSupabase === "function") {
     await window.updateCartItemQtyInSupabase(productId, delta);
   }
@@ -319,24 +390,30 @@ function renderCartDrawer() {
     return;
   }
 
-  container.innerHTML = studioCart.map(item => `
+  container.innerHTML = studioCart.map(item => {
+    const safeId = escapeHtml(item.id);
+    const safeImg = escapeHtml(sanitizeImageUrl(item.image));
+    const safeBrand = escapeHtml(item.brand);
+    const safeTitle = escapeHtml(item.title);
+    return `
     <div class="cart-item">
-      <img src="${item.image}" alt="${item.title}" class="cart-thumb">
+      <img src="${safeImg}" alt="${safeTitle}" class="cart-thumb" onerror="this.onerror=null;this.src='img/Monreo.png';">
       <div class="cart-info">
         <div>
-          <span class="cart-item-brand">${item.brand}</span>
-          <h4 class="cart-item-name">${item.title}</h4>
+          <span class="cart-item-brand">${safeBrand}</span>
+          <h4 class="cart-item-name">${safeTitle}</h4>
         </div>
         <div class="cart-item-price">${formatPrice(item.price * item.quantity)}</div>
         <div class="cart-stepper">
-          <button onclick="updateCartQty('${item.id}', -1)" aria-label="Decrease">−</button>
+          <button onclick="updateCartQty('${safeId}', -1)" aria-label="Decrease">−</button>
           <span>${item.quantity}</span>
-          <button onclick="updateCartQty('${item.id}', 1)" aria-label="Increase">+</button>
-          <button class="cart-del-btn" onclick="removeCartItem('${item.id}')">Remove</button>
+          <button onclick="updateCartQty('${safeId}', 1)" aria-label="Increase">+</button>
+          <button class="cart-del-btn" onclick="removeCartItem('${safeId}')">Remove</button>
         </div>
       </div>
     </div>
-  `).join("");
+  `;
+  }).join("");
 }
 
 // Global JS API for adding products
@@ -354,7 +431,7 @@ window.addCustomProduct = function(item) {
     rentalPrice: Number(item.rentalPrice) || 0,
     images: Array.isArray(item.images) && item.images.length > 0 
       ? item.images 
-      : [item.image || "img/monroe-logo.png"],
+      : [item.image || "img/Monreo.png"],
     description: item.description || "Archival luxury piece.",
     details: item.details || {
       composition: "Pure Natural Fiber",
@@ -455,6 +532,8 @@ function matchesCategory(item, cat) {
   if (c === "clothing" && (itemCat.includes("clothing") || itemCat.includes("clothes"))) return true;
   if (c === "bags" && (itemCat.includes("bag") || itemSub.includes("bag"))) return true;
   if (c === "shoes" && (itemCat.includes("shoe") || itemSub.includes("shoe") || itemSub.includes("sandals") || itemSub.includes("mules") || itemSub.includes("heels"))) return true;
+  if (c.includes("sweaters") && (itemCat.includes("sweaters"))) return true;
+  if (c.includes("cardigans") && (itemCat.includes("cardigans"))) return true;
   if (c.includes("accessor") && (itemCat.includes("accessor") || itemSub.includes("earring") || itemSub.includes("jewelry") || itemSub.includes("sunglass") || itemSub.includes("glasses"))) return true;
   if (c.includes("home") || c.includes("interior") || c.includes("decor")) {
     return itemCat.includes("home") || itemCat.includes("interior") || itemSub.includes("decor");
@@ -477,7 +556,7 @@ function populateBrandFilter() {
   const currentVal = activeShopFilters.brand;
 
   brandSelect.innerHTML = `<option value="All">All Designers</option>` +
-    brands.map(b => `<option value="${b}">${b}</option>`).join("");
+    brands.map(b => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`).join("");
 
   if (brands.some(b => b.toUpperCase() === currentVal.toUpperCase())) {
     brandSelect.value = currentVal;
@@ -514,6 +593,7 @@ function renderShopCatalog() {
       (p.title && p.title.toLowerCase().includes(q)) ||
       (p.category && p.category.toLowerCase().includes(q)) ||
       (p.subcategory && p.subcategory.toLowerCase().includes(q)) ||
+      (p.sku && p.sku.toLowerCase().includes(q)) ||
       (p.description && p.description.toLowerCase().includes(q))
     );
   }
@@ -552,20 +632,24 @@ function renderShopCatalog() {
 
   // Render product cards
   grid.innerHTML = list.map(item => {
-    const mainImg = (item.images && item.images[0]) || "img/monroe-logo.png";
-    const hoverImg = (item.images && item.images[1]) || mainImg;
+    const mainImg = escapeHtml(sanitizeImageUrl(item.images && item.images[0]));
+    const hoverImg = escapeHtml(sanitizeImageUrl((item.images && item.images[1]) || (item.images && item.images[0])));
+    const safeBrand = escapeHtml(item.brand || "");
+    const safeTitle = escapeHtml(item.title || "");
+    const url = `product.html?id=${encodeURIComponent(item.id)}`;
     return `
       <article class="product-card">
-        <a href="product.html?id=${item.id}" class="product-media" title="View ${item.title}">
-          <img src="${mainImg}" alt="${item.brand} ${item.title}" class="img-main" loading="lazy">
-          <img src="${hoverImg}" alt="${item.brand} ${item.title}" class="img-hover" loading="lazy">
+        <a href="${url}" class="product-media" title="View ${safeTitle}">
+          <img src="${mainImg}" alt="${safeBrand} ${safeTitle}" class="img-main" loading="lazy">
+          <img src="${hoverImg}" alt="${safeBrand} ${safeTitle}" class="img-hover" loading="lazy">
           ${renderSoldRibbonHtml(isProductSold(item))}
+          ${renderSaleBadgeHtml(item)}
         </a>
         <div class="product-meta">
-          <span class="meta-brand">${item.brand}</span>
-          <a href="product.html?id=${item.id}" class="meta-title">${item.title}</a>
-          <span class="meta-price">${formatPrice(item.price)}</span>
-          <a href="product.html?id=${item.id}" class="view-details-link">View Details →</a>
+          <span class="meta-brand">${safeBrand}</span>
+          <a href="${url}" class="meta-title">${safeTitle}</a>
+          <span class="meta-price">${formatCardPriceLabel(item)}</span>
+          <a href="${url}" class="view-details-link">View Details →</a>
         </div>
       </article>
     `;
@@ -647,8 +731,14 @@ function initProductDetailPage() {
 
 
 const details = product.details || {};
-  const images = (product.images && product.images.length > 0) ? product.images : ["img/monroe-logo.png"];
+  const rawImages = (product.images && product.images.length > 0) ? product.images : ["img/Monreo.png"];
+  const images = rawImages.map(sanitizeImageUrl);
   const isSold = isProductSold(product);
+  const safeBrand = escapeHtml(product.brand || "");
+  const safeTitle = escapeHtml(product.title || "");
+  const safeCategory = escapeHtml(product.category || "");
+  const safeCondition = escapeHtml(product.condition || "");
+  const safeId = escapeHtml(product.id);
 
   // Словник гарних назв для стандартних ключів (для кастомних назва підтягнеться автоматично)
   const specLabelsMap = {
@@ -675,9 +765,9 @@ const details = product.details || {};
         <span>/</span>
         <a href="shop.html">Shop</a>
         <span>/</span>
-        <a href="shop.html?category=${encodeURIComponent(product.category)}">${product.category}</a>
+        <a href="shop.html?category=${encodeURIComponent(product.category || '')}">${safeCategory}</a>
         <span>/</span>
-        <span class="active-crumb">${product.brand}</span>
+        <span class="active-crumb">${safeBrand}</span>
       </nav>
 
       <div class="product-layout-split">
@@ -686,15 +776,15 @@ const details = product.details || {};
         <div class="product-gallery">
           <div class="product-thumbs">
             ${images.map((imgUrl, i) => `
-              <button class="thumb-btn ${i === 0 ? 'is-active' : ''}" onclick="switchDetailPhoto('${imgUrl}', this)" aria-label="Angle ${i + 1}">
-                <img src="${imgUrl}" alt="Thumbnail ${i + 1}">
+              <button class="thumb-btn ${i === 0 ? 'is-active' : ''}" onclick="switchDetailPhoto('${escapeHtml(imgUrl)}', this)" aria-label="Angle ${i + 1}">
+                <img src="${escapeHtml(imgUrl)}" alt="Thumbnail ${i + 1}">
                 ${renderSoldRibbonHtml(isSold, "sold-out-ribbon--xs")}
               </button>
             `).join("")}
           </div>
 
           <div class="product-main-stage">
-            <img src="${images[0]}" alt="${product.brand} ${product.title}" id="detail-main-img" class="detail-main-photo">
+            <img src="${escapeHtml(images[0])}" alt="${safeBrand} ${safeTitle}" id="detail-main-img" class="detail-main-photo">
             ${renderSoldRibbonHtml(isSold, "sold-out-ribbon--lg")}
           </div>
         </div>
@@ -702,23 +792,37 @@ const details = product.details || {};
         <!-- Clean Editorial Info Column (без акордеонів) -->
         <div class="product-info-column editorial-info">
           <div class="editorial-header">
-            <span class="product-brand-kicker">${product.brand}</span>
-            ${product.condition ? `<span class="editorial-condition">${product.condition}</span>` : ''}
+            <span class="product-brand-kicker">${safeBrand}</span>
+            ${safeCondition ? `<span class="editorial-condition">${safeCondition}</span>` : ''}
           </div>
 
-          <h1 class="product-headline editorial-title">${product.title}</h1>
+          <h1 class="product-headline editorial-title">${safeTitle}</h1>
 
           <div class="editorial-price-row">
-            <span class="product-primary-price">${formatPrice(product.price)}</span>
-            ${product.originalPrice > product.price ? `
-              <span class="product-orig-price">Est. Retail ${formatPrice(product.originalPrice)}</span>
-            ` : ''}
+            ${isRentalOnly(product) ? `
+              <span class="product-primary-price">Rent from ${formatPrice(getDisplayRentalFee(product))} / 3 Days</span>
+            ` : `
+              <span class="product-primary-price">${formatPrice(product.price)}</span>
+              ${hasSaleDiscount(product) ? `
+                <span class="product-orig-price">${formatPrice(product.compareAtPrice)}</span>
+                <span class="product-sale-badge">Sale</span>
+              ` : (product.originalPrice > product.price ? `
+                <span class="product-orig-price">Est. Retail ${formatPrice(product.originalPrice)}</span>
+              ` : '')}
+            `}
           </div>
+
+          ${product.sku ? `
+            <div class="editorial-sku-line">
+              <span class="size-label">SKU</span>
+              <span class="size-value">${escapeHtml(product.sku)}</span>
+            </div>
+          ` : ''}
 
           ${details.size ? `
             <div class="editorial-size-line">
               <span class="size-label">Size</span>
-              <span class="size-value">${details.size}</span>
+              <span class="size-value">${escapeHtml(details.size)}</span>
             </div>
           ` : ''}
 
@@ -728,8 +832,12 @@ const details = product.details || {};
               <button class="btn-add-bag" disabled style="opacity:0.5;cursor:not-allowed;">
                 Sold Out
               </button>
+            ` : isRentalOnly(product) ? `
+              <a href="checkout.html?mode=rental&productId=${encodeURIComponent(product.id)}" class="btn-add-bag" style="text-align:center;text-decoration:none;display:flex;align-items:center;justify-content:center;">
+                Reserve for Rental — ${formatPrice(getDisplayRentalFee(product))} / 3 Days
+              </a>
             ` : `
-              <button class="btn-add-bag" onclick="addToCart('${product.id}')">
+              <button class="btn-add-bag" onclick="addToCart('${safeId}')">
                 Add to Bag — ${formatPrice(product.price)}
               </button>
 
@@ -754,7 +862,7 @@ const details = product.details || {};
                   ${detailEntries.map(([key, val]) => {
                     // Якщо ключ є в словнику — беремо гарну назву, інакше робимо першу літеру великою
                     const label = specLabelsMap[key] || (key.charAt(0).toUpperCase() + key.slice(1));
-                    return `<li><span>${label}</span><span>${val}</span></li>`;
+                    return `<li><span>${escapeHtml(label)}</span><span>${escapeHtml(val)}</span></li>`;
                   }).join("")}
                 </ul>
               </div>
@@ -762,7 +870,7 @@ const details = product.details || {};
             ${product.description ? `
                 <div class="ed-block">
                   <h2 class="ed-block-title">Description</h2>
-                  <p class="ed-desc">${product.description}</p>
+                  <p class="ed-desc">${escapeHtml(product.description)}</p>
                 </div>
               `
              : ''}
@@ -778,19 +886,23 @@ const details = product.details || {};
         <h2 class="related-title">You May Also Admire</h2>
         <div class="minimal-grid">
           ${getStudioProducts().filter(p => p.id !== product.id).slice(0, 4).map(rel => {
-            const rMain = (rel.images && rel.images[0]) || "img/monroe-logo.png";
-            const rHov = (rel.images && rel.images[1]) || rMain;
+            const rMain = escapeHtml(sanitizeImageUrl(rel.images && rel.images[0]));
+            const rHov = escapeHtml(sanitizeImageUrl((rel.images && rel.images[1]) || (rel.images && rel.images[0])));
+            const rBrand = escapeHtml(rel.brand || "");
+            const rTitle = escapeHtml(rel.title || "");
+            const rUrl = `product.html?id=${encodeURIComponent(rel.id)}`;
             return `
               <article class="product-card">
-                <a href="product.html?id=${rel.id}" class="product-media">
-                  <img src="${rMain}" alt="${rel.title}" class="img-main">
-                  <img src="${rHov}" alt="${rel.title}" class="img-hover">
+                <a href="${rUrl}" class="product-media">
+                  <img src="${rMain}" alt="${rTitle}" class="img-main">
+                  <img src="${rHov}" alt="${rTitle}" class="img-hover">
                   ${renderSoldRibbonHtml(isProductSold(rel))}
+                  ${renderSaleBadgeHtml(rel)}
                 </a>
                 <div class="product-meta">
-                  <span class="meta-brand">${rel.brand}</span>
-                  <a href="product.html?id=${rel.id}" class="meta-title">${rel.title}</a>
-                  <span class="meta-price">${formatPrice(rel.price)}</span>
+                  <span class="meta-brand">${rBrand}</span>
+                  <a href="${rUrl}" class="meta-title">${rTitle}</a>
+                  <span class="meta-price">${formatCardPriceLabel(rel)}</span>
                 </div>
               </article>
             `;
@@ -952,109 +1064,32 @@ window.switchDetailPhoto = switchDetailPhoto;
 function renderRentalFeatured() {
   const grid = document.getElementById("rental-featured-grid");
   if (!grid) return;
-  const items = getStudioProducts().filter(p => p.rentalAvailable).slice(0, 4);
+  const items = getStudioProducts().filter(p => p.rentalAvailable && !isProductSold(p));
   grid.innerHTML = items.map(item => {
-    const mainImg = (item.images && item.images[0]) || "img/monroe-logo.png";
-    const hoverImg = (item.images && item.images[1]) || mainImg;
+    const mainImg = escapeHtml(sanitizeImageUrl(item.images && item.images[0]));
+    const hoverImg = escapeHtml(sanitizeImageUrl((item.images && item.images[1]) || (item.images && item.images[0])));
+    const safeBrand = escapeHtml(item.brand || "");
+    const safeTitle = escapeHtml(item.title || "");
+    const url = `product.html?id=${encodeURIComponent(item.id)}`;
+    const rentFee = item.rentalPrice ?? Math.max(120, Math.round((Number(item.price) || 400) * 0.25));
     return `
       <article class="product-card">
-        <a href="product.html?id=${item.id}" class="product-media" title="View ${item.title}">
-          <img src="${mainImg}" alt="${item.brand} ${item.title}" class="img-main" loading="lazy">
-          <img src="${hoverImg}" alt="${item.brand} ${item.title}" class="img-hover" loading="lazy">
+        <a href="${url}" class="product-media" title="View ${safeTitle}">
+          <img src="${mainImg}" alt="${safeBrand} ${safeTitle}" class="img-main" loading="lazy">
+          <img src="${hoverImg}" alt="${safeBrand} ${safeTitle}" class="img-hover" loading="lazy">
           ${renderSoldRibbonHtml(isProductSold(item))}
+          ${renderSaleBadgeHtml(item)}
         </a>
         <div class="product-meta">
-          <span class="meta-brand">${item.brand}</span>
-          <a href="product.html?id=${item.id}" class="meta-title">${item.title}</a>
-          <span class="meta-price">Rent from ${formatPrice(item.rentalPrice)} / 3 Days</span>
-          <a href="product.html?id=${item.id}" class="view-details-link">View Details & Book →</a>
+          ${safeBrand ? `<span class="meta-brand">${safeBrand}</span>` : ""}
+          <a href="${url}" class="meta-title">${safeTitle}</a>
+          <span class="meta-price">Rent from ${formatPrice(rentFee)} / 3 Days</span>
+          <a href="${url}" class="view-details-link">View Details & Book →</a>
         </div>
       </article>
     `;
   }).join("");
 }
-
-// =============================================================================
-// 8. EVENT LISTENERS & LIFECYCLE
-// =============================================================================
-
-
-
-
-// Good display of items on all pages
-
-
-(function () {
-  const grid = document.getElementById("rental-featured-grid");
-  if (!grid) return;
-
-  function formatPriceCad(price) {
-    if (price === null || price === undefined || price === "") return "";
-    const num = Number(price);
-    if (Number.isNaN(num)) return String(price);
-    return `${num.toString().replace(/\B(?=(\d{3})+(?!\d))/g, " ")} $`;
-  }
-
-  function renderRentalProducts(items) {
-    if (!Array.isArray(items) || items.length === 0) return;
-
-    const rentalPool = items.filter((p) => p.rentalAvailable === true);
-    const source = rentalPool.length > 0 ? rentalPool : items;
-
-    // Динамічно беремо id орендних товарів із актуального списку items
-    const rentalIds = rentalPool.map((p) => String(p.id));
-    console.log("Rental IDs:", rentalIds);
-
-    const picked = rentalIds
-      .map((id) => source.find((p) => String(p.id) === id))
-      .filter(Boolean);
-
-    const productsToShow = (picked.length > 0 ? picked : source).slice(0, rentalIds.length);
-
-    grid.innerHTML = productsToShow
-      .map((product) => {
-        const imgs = Array.isArray(product.images) ? product.images : [];
-        const mainImg = imgs[0] || "";
-        const hoverImg = imgs[1] || mainImg;
-        const title = product.title || "";
-        const brand = product.brand || "";
-        const imgAlt = `${brand} ${title}`.trim();
-        const rentPriceFormatted = formatPriceCad(product.rentalPrice);
-        const rentLabel = rentPriceFormatted ? `Rent from ${rentPriceFormatted} / 3 Days` : "";
-        const productUrl = `product.html?id=${encodeURIComponent(product.id)}`;
-
-        return `
-          <article class="product-card">
-            <a href="${productUrl}" class="product-media" title="View ${title}">
-              ${mainImg ? `<img src="${mainImg}" alt="${imgAlt}" class="img-main" loading="lazy">` : ""}
-              ${hoverImg ? `<img src="${hoverImg}" alt="${imgAlt}" class="img-hover" loading="lazy">` : ""}
-              ${renderSoldRibbonHtml(isProductSold(product))}
-            </a>
-            <div class="product-meta">
-              ${brand ? `<span class="meta-brand">${brand}</span>` : ""}
-              <a href="${productUrl}" class="meta-title">${title}</a>
-              ${rentLabel ? `<span class="meta-price">${rentLabel}</span>` : ""}
-              <a href="${productUrl}" class="view-details-link">View Details & Book →</a>
-            </div>
-          </article>
-        `;
-      })
-      .join("");
-  }
-
-  const initialItems = typeof getProductItems === "function" ? getProductItems() : [];
-  if (initialItems.length > 0) {
-    renderRentalProducts(initialItems);
-  }
-
-  if (typeof fetchProductsFromSupabase === "function") {
-    fetchProductsFromSupabase().then((liveItems) => {
-      if (Array.isArray(liveItems) && liveItems.length > 0) {
-        renderRentalProducts(liveItems);
-      }
-    });
-  }
-})();
 
 
 
@@ -1087,22 +1122,25 @@ function renderHomeFeatured() {
   grid.innerHTML = items
     .map((item) => {
       const imgs = Array.isArray(item.images) ? item.images : [];
-      const mainImg = imgs[0] || "";
-      const hoverImg = imgs[1] || mainImg;
-      const altText = `${item.brand || ""} ${item.title || ""}`.trim();
+      const mainImg = escapeHtml(sanitizeImageUrl(imgs[0]));
+      const hoverImg = escapeHtml(sanitizeImageUrl(imgs[1] || imgs[0]));
+      const safeBrand = escapeHtml(item.brand || "");
+      const safeTitle = escapeHtml(item.title || "");
+      const altText = `${safeBrand} ${safeTitle}`.trim();
       const url = `product.html?id=${encodeURIComponent(item.id)}`;
 
       return `
         <article class="product-card">
-          <a href="${url}" class="product-media" title="View ${item.title || ""}">
-            ${mainImg ? `<img src="${mainImg}" alt="${altText}" class="img-main" loading="lazy">` : ""}
-            ${hoverImg ? `<img src="${hoverImg}" alt="${altText}" class="img-hover" loading="lazy">` : ""}
+          <a href="${url}" class="product-media" title="View ${safeTitle}">
+            <img src="${mainImg}" alt="${altText}" class="img-main" loading="lazy">
+            <img src="${hoverImg}" alt="${altText}" class="img-hover" loading="lazy">
             ${renderSoldRibbonHtml(isProductSold(item))}
+            ${renderSaleBadgeHtml(item)}
           </a>
           <div class="product-meta">
-            ${item.brand ? `<span class="meta-brand">${item.brand}</span>` : ""}
-            <a href="${url}" class="meta-title">${item.title || ""}</a>
-            <span class="meta-price">${formatPrice(item.price)}</span>
+            ${safeBrand ? `<span class="meta-brand">${safeBrand}</span>` : ""}
+            <a href="${url}" class="meta-title">${safeTitle}</a>
+            <span class="meta-price">${formatCardPriceLabel(item)}</span>
             <a href="${url}" class="view-details-link">View Details →</a>
           </div>
         </article>

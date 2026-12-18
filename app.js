@@ -7,7 +7,11 @@ const rateLimit = require("express-rate-limit");
 const { createClient } = require("@supabase/supabase-js");
 const emailTemplate = require("./email");
 const paidEmailTemplate = require("./emailPay");
-const { roundCurrency } = require("./lib/pricing");
+const {
+  roundCurrency,
+  RENTAL_BUFFER_DAYS,
+  calculateRentalPrice,
+} = require("./lib/pricing");
 const {
   getConfig: getCanadaPostConfig,
   normalizePostalCode,
@@ -23,6 +27,7 @@ const {
   isMissingColumnError,
   generateOrderRef,
   fetchProductsByIds,
+  getBookedRentalRanges,
   normalizeFulfillmentMethod,
   validateAndPriceOrder,
   syncOrderToSupabase,
@@ -150,6 +155,43 @@ function renderEmailText(payload) {
   return typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
 }
 
+function renderCustomerEmailHtml(payload) {
+  if (
+    isPayStage(payload) &&
+    paidEmailTemplate &&
+    typeof paidEmailTemplate.renderCustomerPaidEmailHtml === "function"
+  ) {
+    return paidEmailTemplate.renderCustomerPaidEmailHtml(payload);
+  }
+  if (emailTemplate && typeof emailTemplate.renderCustomerOrderEmail === "function") {
+    return emailTemplate.renderCustomerOrderEmail(payload);
+  }
+  return renderEmailHtml(payload);
+}
+
+function renderCustomerEmailText(payload) {
+  if (
+    isPayStage(payload) &&
+    paidEmailTemplate &&
+    typeof paidEmailTemplate.renderCustomerPaidEmailText === "function"
+  ) {
+    return paidEmailTemplate.renderCustomerPaidEmailText(payload);
+  }
+  if (emailTemplate && typeof emailTemplate.generateCustomerOrderText === "function") {
+    return emailTemplate.generateCustomerOrderText(payload);
+  }
+  return renderEmailText(payload);
+}
+
+function isValidCustomerEmail(customerEmail, adminRecipient) {
+  const clean = String(customerEmail || "").trim();
+  return Boolean(
+    clean &&
+      /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean) &&
+      (!adminRecipient || clean.toLowerCase() !== adminRecipient.toLowerCase())
+  );
+}
+
 async function sendOrderEmail({ to, subject, html, text }) {
   if (!brevoApiKey) {
     console.warn("⚠️ BREVO_API_KEY не задано — лист не відправлено");
@@ -192,12 +234,31 @@ async function dispatchPaidNotificationEmail(order) {
     status: "paid_stripe",
     stage: "pay",
   };
-  return sendOrderEmail({
+  const adminHtml = renderEmailHtml(paidPayload);
+  const adminText = renderEmailText(paidPayload);
+
+  const ownerRes = await sendOrderEmail({
     to: payEmail,
     subject: `[Monroe Archive] 💳 (Pay) Оплату підтверджено: #${orderRef} (CA$${amountTotal.toFixed(2)})`,
-    html: renderEmailHtml(paidPayload),
-    text: renderEmailText(paidPayload),
+    html: adminHtml,
+    text: adminText,
   });
+
+  const customerEmail = String(order?.email || "").trim();
+  if (isValidCustomerEmail(customerEmail, payEmail)) {
+    try {
+      await sendOrderEmail({
+        to: customerEmail,
+        subject: `Monroe Closet Studio — Payment Confirmed (#${orderRef})`,
+        html: renderCustomerEmailHtml(paidPayload),
+        text: renderCustomerEmailText(paidPayload),
+      });
+    } catch (custErr) {
+      console.warn("⚠️ Customer payment confirmation email failed:", custErr.message);
+    }
+  }
+
+  return ownerRes;
 }
 
 // =============================================================================
@@ -380,6 +441,46 @@ app.post(
               })
               .eq("order_ref", paymentIntent.metadata?.order_ref || "");
           }
+
+          try {
+            const { data: failedOrder } = await supabase
+              .from("orders")
+              .select("*")
+              .or(`stripe_payment_intent_id.eq.${paymentIntent.id},order_ref.eq.${paymentIntent.metadata?.order_ref || ""}`)
+              .limit(1)
+              .maybeSingle();
+
+            const adminPayload = {
+              ...(failedOrder || {
+                order_ref: paymentIntent.metadata?.order_ref || paymentIntent.id,
+                customer_name: paymentIntent.metadata?.customer_name || "Клієнт",
+                email: paymentIntent.receipt_email || paymentIntent.metadata?.email || "",
+                phone: paymentIntent.metadata?.phone || "",
+                total_amount: typeof paymentIntent.amount === "number" ? Number((paymentIntent.amount / 100).toFixed(2)) : 0,
+                payment_method: "stripe",
+                isRental: paymentIntent.metadata?.is_rental === "true",
+              }),
+              status: nextStatus,
+              payment_status: nextPayStatus,
+              stripe_payment_intent_id: paymentIntent.id,
+              failure_reason:
+                paymentIntent.last_payment_error?.message ||
+                (event.type === "payment_intent.canceled" ? "PaymentIntent canceled" : "Payment failed"),
+              adminEventTitle:
+                event.type === "payment_intent.canceled"
+                  ? "Оплату скасовано (Stripe Canceled)"
+                  : "Помилка оплати Stripe (Payment Failed)",
+            };
+
+            await sendOrderEmail({
+              to: payEmail,
+              subject: `[Monroe Archive] ⚠️ ${event.type === "payment_intent.canceled" ? "Скасовано оплату" : "Помилка оплати"}: #${adminPayload.order_ref}`,
+              html: renderEmailHtml(adminPayload),
+              text: renderEmailText(adminPayload),
+            });
+          } catch (failEmailErr) {
+            console.warn("⚠️ Admin payment failure email failed:", failEmailErr.message);
+          }
         }
         await recordWebhookEventProcessed(
           event,
@@ -397,34 +498,44 @@ app.post(
             typeof session.amount_total === "number"
               ? Number((session.amount_total / 100).toFixed(2))
               : 0;
+          const legacyPaidPayload = {
+            order_ref: orderRef,
+            customer_name:
+              session.metadata?.customer_name ||
+              session.customer_details?.name ||
+              "Клієнт",
+            email:
+              session.customer_details?.email || session.customer_email || "",
+            phone:
+              session.metadata?.phone || session.customer_details?.phone || "",
+            delivery_method:
+              session.metadata?.delivery_method || "Stripe Checkout",
+            payment_method: "stripe",
+            status: "paid_stripe",
+            stage: "pay",
+            total_amount: amountTotal,
+            currency: (session.currency || "cad").toUpperCase(),
+            isRental: session.metadata?.is_rental === "true",
+            type: session.metadata?.is_rental === "true" ? "rental" : "purchase",
+          };
           await sendOrderEmail({
             to: payEmail,
             subject: `[Monroe Archive] 💳 (Pay) Оплату підтверджено: #${orderRef} (CA$${amountTotal.toFixed(2)})`,
-            html: renderEmailHtml({
-              order_ref: orderRef,
-              customer_name:
-                session.metadata?.customer_name ||
-                session.customer_details?.name ||
-                "Клієнт",
-              email:
-                session.customer_details?.email || session.customer_email || "",
-              phone:
-                session.metadata?.phone || session.customer_details?.phone || "",
-              delivery_method:
-                session.metadata?.delivery_method || "Stripe Checkout",
-              payment_method: "stripe",
-              status: "paid_stripe",
-              stage: "pay",
-              total_amount: amountTotal,
-              currency: (session.currency || "cad").toUpperCase(),
-              isRental: session.metadata?.is_rental === "true",
-              type: session.metadata?.is_rental === "true" ? "rental" : "purchase",
-            }),
-            text: renderEmailText({
-              order_ref: orderRef,
-              total_amount: amountTotal,
-            }),
+            html: renderEmailHtml(legacyPaidPayload),
+            text: renderEmailText(legacyPaidPayload),
           });
+          if (isValidCustomerEmail(legacyPaidPayload.email, payEmail)) {
+            try {
+              await sendOrderEmail({
+                to: legacyPaidPayload.email,
+                subject: `Monroe Closet Studio — Payment Confirmed (#${orderRef})`,
+                html: renderCustomerEmailHtml(legacyPaidPayload),
+                text: renderCustomerEmailText(legacyPaidPayload),
+              });
+            } catch (custErr) {
+              console.warn("⚠️ Legacy customer payment email failed:", custErr.message);
+            }
+          }
         }
         await recordWebhookEventProcessed(event, null, orderRef);
       }
@@ -589,12 +700,51 @@ app.post("/api/check-availability", async (req, res) => {
       shippingFee: result.shippingFee,
       tax: result.tax,
       grandTotal: result.grandTotal,
+      rentalPricing: result.rentalPricing || null,
     });
   } catch (err) {
     console.error("❌ Availability check error:", err.message);
     return res
       .status(500)
       .json({ available: false, error: "Could not verify availability." });
+  }
+});
+
+app.get("/api/rental-availability/:productId", async (req, res) => {
+  try {
+    const productId = String(req.params.productId || "").trim();
+    if (!productId) {
+      return res.status(400).json({ ok: false, error: "Missing productId." });
+    }
+    const productsMap = await fetchProductsByIds(supabase, [productId]);
+    const product = productsMap.get(productId);
+    if (!product || product.is_active === false) {
+      return res.status(404).json({ ok: false, error: "Product not found." });
+    }
+
+    const { ranges } = await getBookedRentalRanges(supabase, productId);
+    const samplePricing = calculateRentalPrice(product, 3);
+    const inStock =
+      product.is_sold !== true &&
+      (product.stock === undefined || product.stock === null || Number(product.stock) > 0);
+
+    return res.json({
+      ok: true,
+      productId,
+      rentable: Boolean(product.rental_available),
+      inStock,
+      bufferDays: RENTAL_BUFFER_DAYS,
+      minDays: Math.max(1, Number(product.min_rental_days) || 1),
+      pricing: {
+        basePrice: samplePricing.basePrice,
+        dailyExtraRate: samplePricing.dailyExtraRate,
+        securityDeposit: samplePricing.securityDeposit,
+      },
+      bookedRanges: ranges,
+    });
+  } catch (err) {
+    console.error("❌ Rental availability lookup error:", err.message);
+    return res.status(500).json({ ok: false, error: "Could not load rental availability." });
   }
 });
 
@@ -788,7 +938,19 @@ function buildOrderRecord({ body, pricingResult, orderRef, paymentMethod, paymen
     currency: "CAD",
     isRental: Boolean(body.isRental),
     type: body.isRental ? "rental" : "purchase",
-    rental_details: body.rental_details || null,
+    rental_details: body.isRental
+      ? {
+          ...(body.rental_details || {}),
+          startDate: body.rentalStartDate || body.rental_details?.startDate || null,
+          endDate: body.rentalEndDate || body.rental_details?.endDate || null,
+          securityDeposit:
+            pricingResult.rentalPricing?.securityDeposit ??
+            body.rental_details?.securityDeposit ??
+            250,
+          bufferDays: RENTAL_BUFFER_DAYS,
+          depositStatus: body.rental_details?.depositStatus || "pending",
+        }
+      : body.rental_details || null,
     updated_at: new Date().toISOString(),
   };
 }
@@ -932,6 +1094,26 @@ app.post("/api/create-payment-intent", async (req, res) => {
 
     await syncOrderToSupabase(supabase, orderRecord);
 
+    // Notify admin immediately when a customer initiates Stripe checkout
+    try {
+      const checkoutPayload = {
+        ...orderRecord,
+        stage: "checkout",
+        adminEventTitle: orderRecord.isRental
+          ? "Клієнт почав оплату ОРЕНДИ (Stripe Checkout)"
+          : "Клієнт почав оплату замовлення (Stripe Checkout)",
+      };
+      const totalFormatted = ` (CA$${Number(orderRecord.total_amount || 0).toFixed(2)})`;
+      await sendOrderEmail({
+        to: checkoutEmail,
+        subject: `[Monroe Archive] ⏳ (Checkout) Нове замовлення очікує оплати: #${orderRef}${totalFormatted} — ${fullName}`,
+        html: renderEmailHtml(checkoutPayload),
+        text: renderEmailText(checkoutPayload),
+      });
+    } catch (checkoutEmailErr) {
+      console.warn("⚠️ Admin checkout-started email failed:", checkoutEmailErr.message);
+    }
+
     return res.json({
       ok: true,
       clientSecret: paymentIntent.client_secret,
@@ -1029,6 +1211,13 @@ app.post("/api/orders", async (req, res) => {
     const isCod =
       paymentMethod === "cash_on_delivery" || paymentMethod === "cod";
 
+    if (!isCod) {
+      return res.status(400).json({
+        error:
+          "Only Cash on Delivery orders are accepted on this endpoint. Use /api/create-payment-intent for card payments.",
+      });
+    }
+
     const pricingResult = await validateAndPriceOrder(
       supabase,
       {
@@ -1052,19 +1241,51 @@ app.post("/api/orders", async (req, res) => {
       pricingResult,
       orderRef,
       paymentMethod,
-      paymentStatus: isCod ? "cod_pending" : "pending",
-      orderStatus: isCod
-        ? pricingResult.fulfillmentMethod === "pickup"
+      paymentStatus: "cod_pending",
+      orderStatus:
+        pricingResult.fulfillmentMethod === "pickup"
           ? "ready_for_pickup"
-          : "confirmed"
-        : "pending",
-      legacyStatus: isCod ? "confirmed_cod" : "pending_payment",
+          : "confirmed",
+      legacyStatus: "confirmed_cod",
     });
 
     const syncRes = await syncOrderToSupabase(supabase, orderRecord);
 
-    if (isCod && !body.isRental) {
+    if (!body.isRental) {
       await decrementStockForItems(supabase, pricingResult.verifiedItems);
+    }
+
+    // Server-side order notification email (do not rely on client browser)
+    try {
+      const emailPayload = { ...orderRecord, stage: "checkout" };
+      const adminHtml = renderEmailHtml(emailPayload);
+      const adminText = renderEmailText(emailPayload);
+      const customerName = orderRecord.customer_name || "Клієнт";
+      const totalFormatted = ` (CA$${Number(orderRecord.total_amount || 0).toFixed(2)})`;
+      const subject = orderRecord.isRental
+        ? `[Monroe Archive] 📅 (COD) Новий запит на ОРЕНДУ: #${orderRef}${totalFormatted} — ${customerName}`
+        : `[Monroe Archive] 🛍️ (COD) Нове замовлення: #${orderRef}${totalFormatted} — ${customerName}`;
+
+      await sendOrderEmail({
+        to: checkoutEmail,
+        subject,
+        html: adminHtml,
+        text: adminText,
+      });
+
+      const customerEmail = String(orderRecord.email || "").trim();
+      if (isValidCustomerEmail(customerEmail, checkoutEmail)) {
+        await sendOrderEmail({
+          to: customerEmail,
+          subject: orderRecord.isRental
+            ? `Monroe Closet Studio — Rental Reservation Confirmed (#${orderRef})`
+            : `Monroe Closet Studio — Order Confirmed (#${orderRef})`,
+          html: renderCustomerEmailHtml(emailPayload),
+          text: renderCustomerEmailText(emailPayload),
+        });
+      }
+    } catch (emailErr) {
+      console.warn("⚠️ Server-side COD email notification failed:", emailErr.message);
     }
 
     return res.status(201).json({
@@ -1133,9 +1354,68 @@ app.get("/api/orders/lookup", async (req, res) => {
 // =============================================================================
 // PROTECTED ADMIN API (Ready to integrate with existing Monroe Closet Admin Panel)
 // =============================================================================
-function requireAdminAuth(req, res, next) {
+// Allow cross-origin requests from standalone Admin Panel to /api/admin/*
+app.use("/api/admin", (req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  } else {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+  }
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS");
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type, Authorization, x-admin-token"
+  );
+  if (req.method === "OPTIONS") {
+    return res.sendStatus(204);
+  }
+  return next();
+});
+
+async function requireAdminAuth(req, res, next) {
   const configuredToken = (process.env.ADMIN_API_TOKEN || "").trim();
-  if (!configuredToken) {
+  const authHeader = String(req.headers.authorization || "");
+  const supplied = authHeader.startsWith("Bearer ")
+    ? authHeader.slice(7).trim()
+    : String(req.headers["x-admin-token"] || "").trim();
+
+  if (!supplied) {
+    return res.status(401).json({ ok: false, error: "Unauthorized" });
+  }
+
+  // 1. Static ADMIN_API_TOKEN check
+  if (configuredToken) {
+    const expectedBuf = Buffer.from(configuredToken, "utf8");
+    const suppliedBuf = Buffer.from(supplied, "utf8");
+    if (
+      expectedBuf.length === suppliedBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, suppliedBuf)
+    ) {
+      return next();
+    }
+  }
+
+  // 2. Supabase Admin JWT check (for Admin Panel sessions)
+  if (supabaseUrl && supabaseAnonKey && supplied.split(".").length === 3) {
+    try {
+      const userClient = createClient(supabaseUrl, supabaseAnonKey, {
+        global: { headers: { Authorization: `Bearer ${supplied}` } },
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { data: userData, error: userErr } = await userClient.auth.getUser();
+      if (!userErr && userData?.user) {
+        const { data: isAdmin, error: rpcErr } = await userClient.rpc("is_admin");
+        if (!rpcErr && isAdmin === true) {
+          req.adminUser = userData.user;
+          return next();
+        }
+      }
+    } catch (_) {}
+  }
+
+  if (!configuredToken && !supabaseUrl) {
     return res.status(503).json({
       ok: false,
       code: "ADMIN_TOKEN_NOT_CONFIGURED",
@@ -1143,22 +1423,7 @@ function requireAdminAuth(req, res, next) {
     });
   }
 
-  const authHeader = String(req.headers.authorization || "");
-  const supplied = authHeader.startsWith("Bearer ")
-    ? authHeader.slice(7).trim()
-    : String(req.headers["x-admin-token"] || "").trim();
-
-  const expectedBuf = Buffer.from(configuredToken, "utf8");
-  const suppliedBuf = Buffer.from(supplied, "utf8");
-
-  if (
-    !supplied ||
-    expectedBuf.length !== suppliedBuf.length ||
-    !crypto.timingSafeEqual(expectedBuf, suppliedBuf)
-  ) {
-    return res.status(401).json({ ok: false, error: "Unauthorized" });
-  }
-  return next();
+  return res.status(401).json({ ok: false, error: "Unauthorized" });
 }
 
 const VALID_ORDER_STATUSES = new Set([
@@ -1169,6 +1434,11 @@ const VALID_ORDER_STATUSES = new Set([
   "shipped",
   "delivered",
   "picked_up",
+  "active_rental",
+  "return_in_transit",
+  "returned",
+  "overdue",
+  "completed",
   "cancelled",
 ]);
 
@@ -1252,10 +1522,158 @@ app.patch("/api/admin/orders/:orderRef/status", requireAdminAuth, async (req, re
       });
     }
 
+    const updateFields = {
+      order_status: nextStatus,
+      updated_at: new Date().toISOString(),
+    };
+    if (nextStatus === "cancelled") {
+      updateFields.status = "cancelled";
+    } else if (
+      nextStatus === "delivered" ||
+      nextStatus === "picked_up" ||
+      nextStatus === "returned" ||
+      nextStatus === "completed"
+    ) {
+      updateFields.status = nextStatus;
+    }
+
+    let { data, error } = await supabase
+      .from("orders")
+      .update(updateFields)
+      .eq("order_ref", orderRef)
+      .select()
+      .maybeSingle();
+
+    if (error && isMissingColumnError(error) && nextStatus === "cancelled") {
+      ({ data, error } = await supabase
+        .from("orders")
+        .update({ status: "cancelled", updated_at: new Date().toISOString() })
+        .eq("order_ref", orderRef)
+        .select()
+        .maybeSingle());
+    }
+
+    if (error) throw new Error(error.message);
+    if (!data) return res.status(404).json({ ok: false, error: "Order not found." });
+
+    try {
+      const adminPayload = {
+        ...data,
+        adminEventTitle: `Статус замовлення змінено на: ${nextStatus}`,
+      };
+      await sendOrderEmail({
+        to: ownerEmail,
+        subject: `[Monroe Archive] 🔄 Статус #${orderRef} → ${nextStatus}`,
+        html: renderEmailHtml(adminPayload),
+        text: renderEmailText(adminPayload),
+      });
+
+      const customerNotifyMap = {
+        ready_for_pickup: {
+          title: "Ваше замовлення готове до видачі",
+          subtitle: "Чекаємо на вас у нашому шоурумі Monroe Closet Studio в Торонто.",
+          subject: `Monroe Closet Studio — Ready for Pickup (#${orderRef})`,
+        },
+        shipped: {
+          title: "Ваше замовлення відправлено",
+          subtitle: "Посилка вже в дорозі до вас.",
+          subject: `Monroe Closet Studio — Order Shipped (#${orderRef})`,
+        },
+        delivered: {
+          title: "Ваше замовлення доставлено",
+          subtitle: "Дякуємо, що обираєте Monroe Closet Studio.",
+          subject: `Monroe Closet Studio — Order Delivered (#${orderRef})`,
+        },
+        picked_up: {
+          title: "Замовлення видано",
+          subtitle: "Дякуємо за візит до Monroe Closet Studio.",
+          subject: `Monroe Closet Studio — Order Picked Up (#${orderRef})`,
+        },
+        returned: {
+          title: "Повернення оренди підтверджено",
+          subtitle: "Ми отримали виріб назад. Дякуємо!",
+          subject: `Monroe Closet Studio — Rental Returned (#${orderRef})`,
+        },
+        completed: {
+          title: "Замовлення завершено",
+          subtitle: "Дякуємо, що обрали Monroe Closet Studio.",
+          subject: `Monroe Closet Studio — Order Completed (#${orderRef})`,
+        },
+        cancelled: {
+          title: "Замовлення скасовано",
+          subtitle: "Якщо у вас є запитання, будь ласка, відповідайте на цей лист.",
+          subject: `Monroe Closet Studio — Order Cancelled (#${orderRef})`,
+        },
+      };
+      const custMsg = customerNotifyMap[nextStatus];
+      if (custMsg && isValidCustomerEmail(data.email, ownerEmail)) {
+        const custPayload = {
+          ...data,
+          customerTitle: custMsg.title,
+          customerSubtitle: custMsg.subtitle,
+        };
+        await sendOrderEmail({
+          to: String(data.email).trim(),
+          subject: custMsg.subject,
+          html: renderCustomerEmailHtml(custPayload),
+          text: renderCustomerEmailText(custPayload),
+        });
+      }
+    } catch (statusEmailErr) {
+      console.warn("⚠️ Status update email failed:", statusEmailErr.message);
+    }
+
+    return res.json({ ok: true, order: data });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.patch("/api/admin/orders/:orderRef/rental", requireAdminAuth, async (req, res) => {
+  try {
+    if (!supabase) {
+      return res.status(503).json({ ok: false, error: "Supabase unavailable." });
+    }
+    const orderRef = String(req.params.orderRef || "").trim();
+    const { data: existing, error: fetchErr } = await supabase
+      .from("orders")
+      .select("*")
+      .eq("order_ref", orderRef)
+      .maybeSingle();
+
+    if (fetchErr) throw new Error(fetchErr.message);
+    if (!existing) return res.status(404).json({ ok: false, error: "Order not found." });
+
+    const body = req.body || {};
+    const currentDetails = existing.rental_details && typeof existing.rental_details === "object"
+      ? { ...existing.rental_details }
+      : {};
+
+    if (body.deposit_status !== undefined) {
+      const allowedDeposit = new Set(["pending", "held", "released", "deducted"]);
+      const ds = String(body.deposit_status).trim();
+      if (!allowedDeposit.has(ds)) {
+        return res.status(400).json({ ok: false, error: "Invalid deposit_status." });
+      }
+      currentDetails.depositStatus = ds;
+    }
+    if (body.return_tracking_number !== undefined) {
+      currentDetails.returnTrackingNumber = String(body.return_tracking_number || "").trim() || null;
+    }
+    if (body.return_tracking_url !== undefined) {
+      currentDetails.returnTrackingUrl = String(body.return_tracking_url || "").trim() || null;
+    }
+    if (body.rental_notes !== undefined) {
+      currentDetails.adminNotes = String(body.rental_notes || "").trim().slice(0, 500) || null;
+    }
+    if (body.returned_at !== undefined) {
+      currentDetails.returnedAt = body.returned_at || null;
+    }
+
     const { data, error } = await supabase
       .from("orders")
       .update({
-        order_status: nextStatus,
+        rental_details: currentDetails,
         updated_at: new Date().toISOString(),
       })
       .eq("order_ref", orderRef)
@@ -1263,7 +1681,45 @@ app.patch("/api/admin/orders/:orderRef/status", requireAdminAuth, async (req, re
       .maybeSingle();
 
     if (error) throw new Error(error.message);
-    if (!data) return res.status(404).json({ ok: false, error: "Order not found." });
+
+    try {
+      const adminPayload = {
+        ...data,
+        adminEventTitle: "Оновлено деталі оренди (депозит / повернення)",
+      };
+      await sendOrderEmail({
+        to: ownerEmail,
+        subject: `[Monroe Archive] 📅 Оновлення оренди #${orderRef}`,
+        html: renderEmailHtml(adminPayload),
+        text: renderEmailText(adminPayload),
+      });
+
+      const shouldNotifyCustomer =
+        body.return_tracking_number !== undefined ||
+        body.deposit_status === "released";
+      if (shouldNotifyCustomer && isValidCustomerEmail(data.email, ownerEmail)) {
+        const custPayload = {
+          ...data,
+          customerTitle:
+            body.deposit_status === "released"
+              ? "Гарантійний депозит розблоковано"
+              : "Оновлення інформації щодо оренди",
+          customerSubtitle:
+            body.deposit_status === "released"
+              ? "Ваш гарантійний депозит було повернено/розблоковано."
+              : "Ми оновили деталі повернення вашого замовлення.",
+        };
+        await sendOrderEmail({
+          to: String(data.email).trim(),
+          subject: `Monroe Closet Studio — Rental Update (#${orderRef})`,
+          html: renderCustomerEmailHtml(custPayload),
+          text: renderCustomerEmailText(custPayload),
+        });
+      }
+    } catch (rentalEmailErr) {
+      console.warn("⚠️ Rental update email failed:", rentalEmailErr.message);
+    }
+
     return res.json({ ok: true, order: data });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
@@ -1274,6 +1730,41 @@ app.post("/api/admin/orders/:orderRef/dispatch", requireAdminAuth, async (req, r
   try {
     const orderRef = String(req.params.orderRef || "").trim();
     const result = await dispatchOrderShipment(supabase, orderRef);
+
+    if (!result.alreadyDispatched && result.order) {
+      try {
+        const dispatchedPayload = {
+          ...result.order,
+          tracking_number: result.shipment?.trackingNumber || result.order.tracking_number,
+          tracking_url: result.shipment?.trackingUrl || result.order.tracking_url,
+          label_url: result.shipment?.labelUrl || result.order.label_url,
+          canada_post_shipment_id: result.shipment?.shipmentId || result.order.canada_post_shipment_id,
+          adminEventTitle: "Відправлено через Canada Post (Створено ТТН)",
+        };
+        await sendOrderEmail({
+          to: ownerEmail,
+          subject: `[Monroe Archive] 📦 Відправлено #${orderRef} — ТТН: ${dispatchedPayload.tracking_number || "N/A"}`,
+          html: renderEmailHtml(dispatchedPayload),
+          text: renderEmailText(dispatchedPayload),
+        });
+
+        if (isValidCustomerEmail(result.order.email, ownerEmail)) {
+          await sendOrderEmail({
+            to: String(result.order.email).trim(),
+            subject: `Monroe Closet Studio — Your Order Has Shipped (#${orderRef})`,
+            html: renderCustomerEmailHtml({
+              ...dispatchedPayload,
+              customerTitle: "Ваше замовлення відправлено",
+              customerSubtitle: "Посилка передана в Canada Post. Відстежуйте доставку за номером нижче.",
+            }),
+            text: renderCustomerEmailText(dispatchedPayload),
+          });
+        }
+      } catch (dispatchEmailErr) {
+        console.warn("⚠️ Dispatch email notification failed:", dispatchEmailErr.message);
+      }
+    }
+
     return res.json({ ok: true, ...result });
   } catch (err) {
     return res.status(err.statusCode || 500).json({
@@ -1507,11 +1998,35 @@ app.post("/api/send-order-email", emailLimiter, async (req, res) => {
   if (!orderData || typeof orderData !== "object") {
     return res.status(400).json({ error: "No order payload provided" });
   }
+
+  const orderRef = String(
+    orderData.order_ref || orderData.orderRef || orderData.ref || ""
+  ).trim();
+  if (!orderRef) {
+    return res.status(400).json({ error: "Missing order_ref" });
+  }
+
+  if (supabase) {
+    const { data: existingOrder, error: lookupErr } = await supabase
+      .from("orders")
+      .select("*")
+      .eq("order_ref", orderRef)
+      .maybeSingle();
+    if (lookupErr && !isMissingTableError(lookupErr)) {
+      return res.status(500).json({ error: "Could not verify order." });
+    }
+    if (!existingOrder) {
+      return res.status(404).json({ error: "Order not found." });
+    }
+    const explicitStage = body.stage || body.action || body.event || "";
+    return handleSendOrderEmail(existingOrder, res, explicitStage);
+  }
+
   const explicitStage = body.stage || body.action || body.event || "";
   return handleSendOrderEmail(orderData, res, explicitStage);
 });
 
-app.post("/send", emailLimiter, async (req, res) => {
+app.post("/send", emailLimiter, requireAdminAuth, async (req, res) => {
   const payload = req.body || {};
   const explicitStage = payload.stage || payload.action || payload.event || "";
 

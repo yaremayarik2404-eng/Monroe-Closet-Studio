@@ -50,6 +50,10 @@
     },
     cart: [],
     rentalPiece: null,
+    bookedRanges: [],
+    rentalBufferDays: 2,
+    rentalSecurityDeposit: 250,
+    rentalConflict: null,
     fulfillmentMethod: "delivery", // "delivery" | "pickup"
     paymentMethod: "stripe", // "stripe" | "cash_on_delivery"
     useWhiteGloveCourier: false,
@@ -136,6 +140,12 @@
   const rentalBreakdownEl = document.getElementById("rental-rate-breakdown");
   const rentalPurposeGroup = document.getElementById("field-rental-purpose-group");
   const rentalPurposeSelect = document.getElementById("checkout-rental-purpose");
+  const rentalPresetsWrap = document.getElementById("rental-duration-presets");
+  const rentalAvailabilityEl = document.getElementById("rental-availability-status");
+  const rentalBookedDatesEl = document.getElementById("rental-booked-dates-wrap");
+  const rentalDepositNoticeText = document.getElementById("rental-deposit-notice-text");
+  const checkoutDepositRow = document.getElementById("checkout-deposit-row");
+  const checkoutDepositVal = document.getElementById("checkout-deposit-val");
 
   // Lookup DOM
   const lookupToggleBtn = document.getElementById("track-lookup-toggle");
@@ -353,6 +363,85 @@
     return { total, basePrice, extraDays, extraCost, dailyExtraRate, days };
   }
 
+  function updateRentalPresetButtons(days) {
+    if (!rentalPresetsWrap) return;
+    rentalPresetsWrap.querySelectorAll(".rental-preset-btn").forEach((btn) => {
+      const btnDays = Number(btn.dataset.days);
+      btn.classList.toggle("is-active", btnDays === days);
+    });
+  }
+
+  function updateRentalAvailabilityBanner() {
+    if (!rentalAvailabilityEl || !isRentalMode) return;
+    const startStr = rentalStartDateInp?.value;
+    const endStr = rentalEndDateInp?.value;
+    if (!startStr || !endStr) {
+      rentalAvailabilityEl.style.display = "none";
+      state.rentalConflict = null;
+      return;
+    }
+
+    const dStart = parseLocalDate(startStr);
+    const dEnd = parseLocalDate(endStr);
+    if (!dStart || !dEnd || dEnd <= dStart) {
+      rentalAvailabilityEl.style.display = "block";
+      rentalAvailabilityEl.className = "rental-availability-status is-conflict";
+      rentalAvailabilityEl.textContent = "Return date must be at least 1 day after the start date.";
+      state.rentalConflict = "Invalid date range";
+      return;
+    }
+
+    const conflict = (state.bookedRanges || []).find((r) => {
+      const bStart = parseLocalDate(r.bufferedStart || r.startDate);
+      const bEnd = parseLocalDate(r.bufferedEnd || r.endDate);
+      if (!bStart || !bEnd) return false;
+      return dStart.getTime() <= bEnd.getTime() && bStart.getTime() <= dEnd.getTime();
+    });
+
+    if (conflict) {
+      rentalAvailabilityEl.style.display = "block";
+      rentalAvailabilityEl.className = "rental-availability-status is-conflict";
+      rentalAvailabilityEl.textContent = `Unavailable: Reserved ${conflict.startDate} to ${conflict.endDate} (includes ${state.rentalBufferDays}-day studio care & transit buffer).`;
+      state.rentalConflict = `${conflict.startDate} — ${conflict.endDate}`;
+    } else {
+      rentalAvailabilityEl.style.display = "block";
+      rentalAvailabilityEl.className = "rental-availability-status is-available";
+      rentalAvailabilityEl.textContent = "Selected dates are available for reservation.";
+      state.rentalConflict = null;
+    }
+  }
+
+  async function fetchRentalAvailability(productId) {
+    if (!productId) return;
+    try {
+      const res = await fetch(`/api/rental-availability/${encodeURIComponent(productId)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data.ok) return;
+
+      state.bookedRanges = Array.isArray(data.bookedRanges) ? data.bookedRanges : [];
+      state.rentalBufferDays = Number(data.bufferDays) || 2;
+      if (data.pricing && Number.isFinite(Number(data.pricing.securityDeposit))) {
+        state.rentalSecurityDeposit = Number(data.pricing.securityDeposit);
+      }
+
+      if (rentalBookedDatesEl) {
+        if (state.bookedRanges.length > 0) {
+          const listHtml = state.bookedRanges
+            .map((r) => `${escapeHtml(r.startDate)} → ${escapeHtml(r.endDate)}`)
+            .join(" · ");
+          rentalBookedDatesEl.innerHTML = `<strong>Existing Reservations (+${state.rentalBufferDays}d prep buffer):</strong>${listHtml}`;
+          rentalBookedDatesEl.style.display = "block";
+        } else {
+          rentalBookedDatesEl.style.display = "none";
+        }
+      }
+
+      updateRentalAvailabilityBanner();
+      recalculateTotals();
+    } catch (_) {}
+  }
+
   function initRentalDatePickers() {
     if (!rentalStartDateInp || !rentalEndDateInp) return;
     const now = new Date();
@@ -369,6 +458,23 @@
     rentalEndDateInp.min = formatDateIso(tomorrow);
     rentalEndDateInp.value = formatDateIso(fourDaysLater);
 
+    if (rentalPresetsWrap) {
+      rentalPresetsWrap.querySelectorAll(".rental-preset-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const days = Math.max(1, Number(btn.dataset.days) || 3);
+          const dStart = parseLocalDate(rentalStartDateInp.value) || tomorrow;
+          const nextEnd = new Date(
+            dStart.getFullYear(),
+            dStart.getMonth(),
+            dStart.getDate() + days
+          );
+          rentalEndDateInp.value = formatDateIso(nextEnd);
+          updateRentalAvailabilityBanner();
+          recalculateTotals();
+        });
+      });
+    }
+
     rentalStartDateInp.addEventListener("change", () => {
       const dStart = parseLocalDate(rentalStartDateInp.value);
       if (!dStart) return;
@@ -382,10 +488,12 @@
         );
         rentalEndDateInp.value = formatDateIso(nextEnd);
       }
+      updateRentalAvailabilityBanner();
       recalculateTotals();
     });
 
     rentalEndDateInp.addEventListener("change", () => {
+      updateRentalAvailabilityBanner();
       recalculateTotals();
     });
   }
@@ -430,6 +538,15 @@
     if (isRentalMode) {
       const rp = getRentalPricing(state.rentalPiece);
       subtotal = rp.total;
+      updateRentalPresetButtons(rp.days);
+      const depositAmt = Number(state.rentalSecurityDeposit ?? state.rentalPiece?.rental_deposit ?? 250);
+      if (checkoutDepositRow && checkoutDepositVal) {
+        checkoutDepositRow.style.display = depositAmt > 0 ? "flex" : "none";
+        checkoutDepositVal.textContent = fmt(depositAmt);
+      }
+      if (rentalDepositNoticeText) {
+        rentalDepositNoticeText.innerHTML = `<strong>Archive Preservation &amp; Deposit:</strong> Complimentary white-glove cleaning included. A refundable security hold of ${fmt(depositAmt)} is placed at dispatch/fitting. Return shipping instructions are included in your parcel.`;
+      }
       if (rentalDurationPill) {
         rentalDurationPill.textContent = `${rp.days} ${rp.days === 1 ? "Day" : "Days"} Rental`;
       }
@@ -1115,10 +1232,17 @@
         showFieldError(rentalEndDateInp, "Please select rental return date");
         if (!firstInvalid) firstInvalid = rentalEndDateInp;
         ok = false;
-      } else if (dStart && dEnd < dStart) {
+      } else if (dStart && dEnd <= dStart) {
         showFieldError(
           rentalEndDateInp,
-          "Return date must be on or after start date"
+          "Return date must be at least 1 day after start date"
+        );
+        if (!firstInvalid) firstInvalid = rentalEndDateInp;
+        ok = false;
+      } else if (state.rentalConflict) {
+        showFieldError(
+          rentalEndDateInp,
+          `Selected dates overlap with an existing booking (${state.rentalConflict}). Please choose different dates.`
         );
         if (!firstInvalid) firstInvalid = rentalEndDateInp;
         ok = false;
@@ -1205,12 +1329,23 @@
     let rentalDetails = null;
     if (isRentalMode) {
       const rp = getRentalPricing(state.rentalPiece);
+      const depositAmt = Number(
+        state.rentalSecurityDeposit ?? state.rentalPiece?.rental_deposit ?? 250
+      );
       rentalDetails = {
         startDate: rentalStartDateInp?.value || "",
         endDate: rentalEndDateInp?.value || "",
         days: rp.days,
+        basePrice: rp.basePrice,
+        extraDays: rp.extraDays,
+        extraCost: rp.extraCost,
+        dailyExtraRate: rp.dailyExtraRate,
+        rentalTotal: rp.total,
         purpose: rentalPurposeSelect?.value || "Editorial / Photoshoot",
-        depositAmount: 250,
+        depositAmount: depositAmt,
+        securityDeposit: depositAmt,
+        bufferDays: state.rentalBufferDays || 2,
+        depositStatus: "pending",
       };
     }
 
@@ -1407,7 +1542,6 @@
         return;
       }
 
-      await sendOrderNotificationEmail(data.order, "checkout");
       if (!isRentalMode) {
         await clearCart();
       }
@@ -1599,6 +1733,25 @@
           <span class="checkout-success-row-label">Tax (${escapeHtml(order.tax_label || "CAD Tax")})</span>
           <span class="checkout-success-row-value">${fmt(order.tax_amount)}</span>
         </div>
+        ${
+          order.isRental && order.rental_details
+            ? `
+          <div class="checkout-success-row" style="margin-top:8px;border-top:1px dashed #E8E5DF;padding-top:10px;">
+            <span class="checkout-success-row-label">Rental Period</span>
+            <span class="checkout-success-row-value">${escapeHtml(order.rental_details.startDate || "—")} → ${escapeHtml(order.rental_details.endDate || "—")} (${Number(order.rental_details.days) || 3} days)</span>
+          </div>
+          <div class="checkout-success-row">
+            <span class="checkout-success-row-label">Refundable Security Hold</span>
+            <span class="checkout-success-row-value">${fmt(order.security_deposit || order.rental_details.securityDeposit || order.rental_details.depositAmount || 250)} (${escapeHtml(order.rental_details.depositStatus || "pending")})</span>
+          </div>
+          ${
+            order.return_tracking_number
+              ? `<div class="checkout-success-row"><span class="checkout-success-row-label">Return Tracking</span><span class="checkout-success-row-value">${escapeHtml(order.return_tracking_number)}</span></div>`
+              : ""
+          }
+        `
+            : ""
+        }
         <div class="checkout-success-row" style="font-weight:600;border-top:1px solid #111;margin-top:6px;padding-top:10px;">
           <span class="checkout-success-row-label" style="color:#111;">Total (CAD)</span>
           <span class="checkout-success-row-value">${fmt(order.total_amount)}</span>
@@ -1700,6 +1853,25 @@
   // 10. VIEW RENDERING (STANDARD BAG VS ARCHIVE RENTAL)
   // =========================================================================
   async function updateQuantity(id, delta) {
+    if (delta > 0) {
+      const cartItem = state.cart.find((i) => String(i.id) === String(id));
+      const prod =
+        typeof window.getProductById === "function"
+          ? window.getProductById(id)
+          : null;
+      const availableStock =
+        prod && prod.stock !== undefined && prod.stock !== null
+          ? Number(prod.stock)
+          : 1;
+      if (prod && (prod.isSold || availableStock <= 0)) {
+        showFormAlert("This archival piece is currently sold out.");
+        return;
+      }
+      if (cartItem && cartItem.quantity + delta > availableStock) {
+        showFormAlert(`Only ${availableStock} unit(s) available in archive.`);
+        return;
+      }
+    }
     if (typeof window.updateCartItemQtyInSupabase === "function") {
       await window.updateCartItemQtyInSupabase(id, delta);
     }
@@ -1804,6 +1976,7 @@
 
     // Default rental mode to Local Pickup (showroom fitting) while keeping Delivery selectable
     setFulfillmentMethod("pickup");
+    fetchRentalAvailability(state.rentalPiece.id);
     if (!state.stripe) {
       initStripeElements(state.pricing.grandTotal);
     }

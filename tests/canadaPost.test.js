@@ -14,8 +14,18 @@ const {
   findAddressSuggestions,
   retrieveAddressDetails,
 } = require("../lib/canadaPost");
-const { renderOrderEmail, generateOrderText } = require("../email");
-const { renderPaidEmailHtml, renderPaidEmailText } = require("../emailPay");
+const {
+  renderOrderEmail,
+  generateOrderText,
+  renderCustomerOrderEmail,
+  generateCustomerOrderText,
+} = require("../email");
+const {
+  renderPaidEmailHtml,
+  renderPaidEmailText,
+  renderCustomerPaidEmailHtml,
+  renderCustomerPaidEmailText,
+} = require("../emailPay");
 
 function withTempEnv(vars, fn) {
   const backup = {};
@@ -46,8 +56,8 @@ test("normalizePostalCode, formatPostalCode, and getProvinceFromPostal", () => {
 test("Canada Post and AddressComplete throw clear configuration errors when credentials are missing", async () => {
   await withTempEnv(
     {
-      CANADA_POST_API_USER: "",
-      CANADA_POST_API_PASSWORD: "",
+      CANADA_POST_API_KEY: "",
+      CANADA_POST_API_SECRET: "",
       CANADA_POST_CUSTOMER_NUMBER: "",
       CANADA_POST_ADDRESSCOMPLETE_KEY: "",
     },
@@ -152,8 +162,8 @@ test("getShippingRates parses official Canada Post XML response", async () => {
 
   await withTempEnv(
     {
-      CANADA_POST_API_USER: "cp_user",
-      CANADA_POST_API_PASSWORD: "cp_password",
+      CANADA_POST_API_KEY: "cp_api_key",
+      CANADA_POST_API_SECRET: "cp_api_secret",
       CANADA_POST_CUSTOMER_NUMBER: "1234567",
       CANADA_POST_CONTRACT_ID: "",
     },
@@ -203,8 +213,8 @@ test("createShipment and getTrackingSummary parse official Canada Post responses
 
   await withTempEnv(
     {
-      CANADA_POST_API_USER: "cp_user",
-      CANADA_POST_API_PASSWORD: "cp_password",
+      CANADA_POST_API_KEY: "cp_api_key",
+      CANADA_POST_API_SECRET: "cp_api_secret",
       CANADA_POST_CUSTOMER_NUMBER: "1234567",
       CANADA_POST_CONTRACT_ID: "",
     },
@@ -348,4 +358,186 @@ test("email templates include Canada Post branch, shipping fee, order number, an
     assert.ok(out.includes("18.50"));
   }
   assert.ok(html.includes("Відстежити"));
+});
+
+test("admin emails include rich internal metadata while customer emails exclude internal fields", () => {
+  const richOrder = {
+    order_ref: "MCS-CA-999",
+    customer_name: "Elena Vance",
+    email: "elena@example.com",
+    phone: "+1 416-555-0199",
+    social_handle: "elenavance",
+    fulfillment_method: "delivery",
+    delivery_method: "canada_post_expedited",
+    shipping_service_code: "DOM.EP",
+    shipping_service_name: "Canada Post Expedited Parcel",
+    canada_post_office_id: "CP-M5V-002",
+    canada_post_office_name: "Union Station Post Office",
+    shipping_address: {
+      street: "200 Bay St",
+      unit: "Suite 1200",
+      city: "Toronto",
+      province: "ON",
+      postalCode: "M5J 2J2",
+      country: "CA",
+    },
+    shipping_fee: 20,
+    subtotal_amount: 500,
+    tax_amount: 67.6,
+    tax_label: "HST 13%",
+    province: "ON",
+    total_amount: 587.6,
+    currency: "CAD",
+    payment_method: "stripe",
+    payment_status: "paid",
+    order_status: "shipped",
+    status: "paid_stripe",
+    stripe_payment_intent_id: "pi_3QxSecretAdminOnly999",
+    tracking_number: "7023999988887777",
+    tracking_url: "https://www.canadapost-postescanada.ca/track?id=7023999988887777",
+    label_url: "https://api.canadapost.ca/label/secret-admin-label.pdf",
+    isRental: true,
+    type: "rental",
+    rental_details: {
+      startDate: "2026-12-20",
+      endDate: "2026-12-23",
+      days: 3,
+      purpose: "Editorial Shoot",
+      securityDeposit: 250,
+      depositStatus: "held",
+      bufferDays: 2,
+      adminNotes: "VIP internal studio note: handle with care",
+    },
+    items: [
+      {
+        id: "prod_arch_42",
+        title: "Archival Velvet Coat",
+        brand: "YSL",
+        selected_size: "S",
+        price: 500,
+        quantity: 1,
+      },
+    ],
+  };
+
+  const adminHtml = renderOrderEmail(richOrder);
+  const adminText = generateOrderText(richOrder);
+  const adminPaidHtml = renderPaidEmailHtml(richOrder);
+  const adminPaidText = renderPaidEmailText(richOrder);
+
+  for (const out of [adminHtml, adminText, adminPaidHtml, adminPaidText]) {
+    assert.ok(out.includes("MCS-CA-999"));
+    assert.ok(out.includes("pi_3QxSecretAdminOnly999"));
+    assert.ok(out.includes("CP-M5V-002"));
+  }
+  assert.ok(adminHtml.includes("prod_arch_42"));
+  assert.ok(adminHtml.includes("VIP internal studio note: handle with care"));
+  assert.ok(adminHtml.includes("secret-admin-label.pdf"));
+  assert.ok(adminHtml.includes("DOM.EP"));
+
+  const custHtml = renderCustomerOrderEmail(richOrder);
+  const custText = generateCustomerOrderText(richOrder);
+  const custPaidHtml = renderCustomerPaidEmailHtml(richOrder);
+  const custPaidText = renderCustomerPaidEmailText(richOrder);
+
+  for (const out of [custHtml, custText, custPaidHtml, custPaidText]) {
+    assert.ok(out.includes("MCS-CA-999"));
+    assert.ok(out.includes("7023999988887777"));
+    assert.ok(out.includes("Union Station Post Office"));
+    assert.ok(!out.includes("pi_3QxSecretAdminOnly999"));
+    assert.ok(!out.includes("CP-M5V-002"));
+    assert.ok(!out.includes("VIP internal studio note"));
+    assert.ok(!out.includes("secret-admin-label.pdf"));
+    assert.ok(!out.includes("prod_arch_42"));
+    assert.ok(!out.includes("Автоматичне сповіщення для власника"));
+    assert.ok(!out.includes("ADMIN NOTIFICATION"));
+  }
+  assert.ok(custHtml.includes("Archival Velvet Coat (S)"));
+  assert.ok(custPaidHtml.includes("Archival Velvet Coat (S)"));
+});
+
+test("getShippingRates and getTrackingSummary use Developer Portal OAuth2 JSON API", async () => {
+  const calls = [];
+  const mockFetch = async (url, opts) => {
+    calls.push({ url, method: opts?.method || "GET", headers: opts?.headers || {} });
+    if (url.includes("/oauth2/token")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ access_token: "tok_test_123", expires_in: 1800 }),
+      };
+    }
+    if (url.includes("/rating/v1/prices")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify([
+            {
+              serviceCode: "DOM.RP",
+              serviceName: "Regular Parcel",
+              priceDetails: { due: 35.7 },
+              serviceStandard: {
+                expectedTransitTime: 6,
+                expectedDeliveryDate: "2026-12-22",
+                guaranteedDelivery: false,
+              },
+            },
+          ]),
+      };
+    }
+    if (url.includes("/tracking/v1/pins/")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            pin: "2355925478745332",
+            serviceName: "Xpresspost",
+            expectedDeliveryDate: "2026-12-22",
+            significantEvents: [
+              {
+                eventDate: "2026-12-16",
+                eventTime: "10:00:00",
+                eventDescription: "Electronic information submitted by shipper",
+                eventSite: "TORONTO",
+                eventProvince: "ON",
+              },
+            ],
+          }),
+      };
+    }
+    return { ok: false, status: 404, text: async () => "" };
+  };
+
+  await withTempEnv(
+    {
+      CANADA_POST_API_KEY: "cadd0000111122223333444455550602",
+      CANADA_POST_API_SECRET: "c65c000011112222333344445555928b",
+      CANADA_POST_CUSTOMER_NUMBER: "0001354763",
+      CANADA_POST_CONTRACT_ID: "",
+    },
+    async () => {
+      const rates = await getShippingRates({
+        destinationPostal: "K1A 0B1",
+        weightKg: 1.2,
+        fetchImpl: mockFetch,
+      });
+      assert.equal(rates.rates.length, 1);
+      assert.equal(rates.selectedRate.serviceCode, "DOM.RP");
+      assert.equal(rates.selectedRate.price, 35.7);
+
+      const tracking = await getTrackingSummary({
+        trackingNumber: "2355925478745332",
+        fetchImpl: mockFetch,
+      });
+      assert.equal(tracking.available, true);
+      assert.equal(tracking.shipmentStatus, "in_transit");
+      assert.equal(tracking.events[0].location, "TORONTO, ON");
+    }
+  );
+
+  assert.ok(calls.some((c) => c.url.includes("/oauth2/token")));
+  assert.ok(calls.some((c) => c.url.includes("/rating/v1/prices")));
+  assert.ok(calls.some((c) => c.url.includes("/tracking/v1/pins/2355925478745332/details")));
 });

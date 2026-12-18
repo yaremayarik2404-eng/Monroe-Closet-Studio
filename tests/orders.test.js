@@ -5,6 +5,8 @@ const {
   validateAndPriceOrder,
   finalizePaidOrderFromPaymentIntent,
   sanitizeOrderForCustomer,
+  checkRentalOverlap,
+  decrementStockForItems,
 } = require("../lib/orders");
 
 function createMockSupabase({ products = [], initialOrders = [] } = {}) {
@@ -261,4 +263,208 @@ test("sanitizeOrderForCustomer includes pickup location only for pickup orders",
     items: [],
   });
   assert.equal(deliveryView.pickup_location, null);
+});
+
+test("checkRentalOverlap ignores stale pending_payment holds older than 20 minutes", async () => {
+  const staleIso = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+  const freshIso = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+
+  const makeMock = (rows) => ({
+    from() {
+      const builder = {
+        select() { return builder; },
+        eq() { return builder; },
+        in() { return Promise.resolve({ data: rows, error: null }); },
+        then(resolve) { return resolve({ data: rows, error: null }); },
+      };
+      return builder;
+    },
+  });
+
+  const staleRes = await checkRentalOverlap(
+    makeMock([
+      {
+        order_ref: "MCS-RENT-STALE",
+        status: "pending_payment",
+        created_at: staleIso,
+        rental_details: { startDate: "2026-12-20", endDate: "2026-12-23" },
+        items: [{ id: "101" }],
+      },
+    ]),
+    "101",
+    "2026-12-21",
+    "2026-12-24"
+  );
+  assert.equal(staleRes.available, true);
+
+  const freshRes = await checkRentalOverlap(
+    makeMock([
+      {
+        order_ref: "MCS-RENT-FRESH",
+        status: "pending_payment",
+        created_at: freshIso,
+        rental_details: { startDate: "2026-12-20", endDate: "2026-12-23" },
+        items: [{ id: "101" }],
+      },
+    ]),
+    "101",
+    "2026-12-21",
+    "2026-12-24"
+  );
+  assert.equal(freshRes.available, false);
+});
+
+test("decrementStockForItems uses atomic decrement_product_stock RPC when available", async () => {
+  let calledRpc = null;
+  const mockWithRpc = {
+    async rpc(fnName, params) {
+      calledRpc = { fnName, params };
+      return { data: [{ id: params.p_product_id, stock: 1, is_sold: false }], error: null };
+    },
+  };
+
+  await decrementStockForItems(mockWithRpc, [{ id: "prod-1", quantity: 2 }]);
+  assert.deepEqual(calledRpc, {
+    fnName: "decrement_product_stock",
+    params: { p_product_id: "prod-1", p_qty: 2 },
+  });
+});
+
+
+test("checkRentalOverlap enforces 2-day studio buffer and respects returned/cancelled statuses", async () => {
+  const makeMock = (rows) => ({
+    from() {
+      const builder = {
+        select() { return builder; },
+        eq() { return builder; },
+        then(resolve) { return resolve({ data: rows, error: null }); },
+      };
+      return builder;
+    },
+  });
+
+  // Active delivered rental Dec 10 -> Dec 13 (buffer blocks Dec 8 -> Dec 15)
+  const dbWithDelivered = makeMock([
+    {
+      order_ref: "MCS-RENT-1",
+      status: "delivered",
+      order_status: "active_rental",
+      rental_details: { startDate: "2026-12-10", endDate: "2026-12-13" },
+      items: [{ id: "101" }],
+    },
+  ]);
+
+  const bufferConflict = await checkRentalOverlap(
+    dbWithDelivered,
+    "101",
+    "2026-12-14",
+    "2026-12-17"
+  );
+  assert.equal(bufferConflict.available, false);
+  assert.equal(bufferConflict.bufferDays, 2);
+
+  const afterBuffer = await checkRentalOverlap(
+    dbWithDelivered,
+    "101",
+    "2026-12-16",
+    "2026-12-19"
+  );
+  assert.equal(afterBuffer.available, true);
+
+  // Returned rental no longer blocks overlapping dates
+  const dbWithReturned = makeMock([
+    {
+      order_ref: "MCS-RENT-2",
+      status: "returned",
+      order_status: "returned",
+      rental_details: { startDate: "2026-12-10", endDate: "2026-12-13" },
+      items: [{ id: "101" }],
+    },
+  ]);
+  const freedRes = await checkRentalOverlap(
+    dbWithReturned,
+    "101",
+    "2026-12-11",
+    "2026-12-14"
+  );
+  assert.equal(freedRes.available, true);
+});
+
+test("validateAndPriceOrder enforces min_rental_days and returns untaxed securityDeposit", async () => {
+  const mockDb = createMockSupabase({
+    products: [
+      {
+        id: "202",
+        brand: "Dior",
+        title: "Archival Gown",
+        price: 2000,
+        rental_available: true,
+        rental_price: 300,
+        rental_deposit: 400,
+        min_rental_days: 3,
+        stock: 1,
+        is_sold: false,
+      },
+    ],
+  });
+
+  const tooShort = await validateAndPriceOrder(mockDb, {
+    items: [{ id: "202", quantity: 1 }],
+    isRental: true,
+    rentalStartDate: "2027-01-10",
+    rentalEndDate: "2027-01-12",
+    fulfillment_method: "pickup",
+  });
+  assert.equal(tooShort.ok, false);
+  assert.equal(tooShort.code, "MIN_RENTAL_DAYS");
+
+  const valid = await validateAndPriceOrder(mockDb, {
+    items: [{ id: "202", quantity: 1 }],
+    isRental: true,
+    rentalStartDate: "2027-01-10",
+    rentalEndDate: "2027-01-13",
+    fulfillment_method: "pickup",
+  });
+  assert.equal(valid.ok, true);
+  assert.equal(valid.subtotal, 300);
+  assert.equal(valid.tax.amount, 39); // 13% of 300, deposit is NOT taxed
+  assert.equal(valid.grandTotal, 339);
+  assert.equal(valid.rentalPricing.securityDeposit, 400);
+});
+
+test("validateAndPriceOrder rejects purchasing a rental-only item but allows renting it", async () => {
+  const mockDb = createMockSupabase({
+    products: [
+      {
+        id: "303",
+        brand: "Valentino",
+        title: "Archive Runway Gown",
+        price: 0,
+        rental_available: true,
+        rental_price: 280,
+        rental_deposit: 250,
+        min_rental_days: 3,
+        stock: 1,
+        is_sold: false,
+      },
+    ],
+  });
+
+  const buyAttempt = await validateAndPriceOrder(mockDb, {
+    items: [{ id: "303", quantity: 1 }],
+    isRental: false,
+    fulfillment_method: "pickup",
+  });
+  assert.equal(buyAttempt.ok, false);
+  assert.equal(buyAttempt.code, "RENTAL_ONLY_ITEM");
+
+  const rentAttempt = await validateAndPriceOrder(mockDb, {
+    items: [{ id: "303", quantity: 1 }],
+    isRental: true,
+    rentalStartDate: "2027-02-01",
+    rentalEndDate: "2027-02-04",
+    fulfillment_method: "pickup",
+  });
+  assert.equal(rentAttempt.ok, true);
+  assert.equal(rentAttempt.subtotal, 280);
 });

@@ -16,10 +16,16 @@ function mapDbProduct(row) {
     category: row.category,
     subcategory: row.subcategory,
     price: row.price,
+    compareAtPrice: Number(row.compare_at_price ?? row.compareAtPrice) || 0,
     originalPrice: row.original_price ?? row.originalPrice ?? 0,
+    sku: row.sku || "",
+    isActive: row.is_active !== false,
     condition: row.condition,
     rentalAvailable: Boolean(row.rental_available ?? row.rentalAvailable),
     rentalPrice: row.rental_price ?? row.rentalPrice ?? null,
+    rentalDeposit: row.rental_deposit ?? row.rentalDeposit ?? 250,
+    minRentalDays: row.min_rental_days ?? row.minRentalDays ?? 3,
+    rentalOnly: Boolean(row.rental_available ?? row.rentalAvailable) && (!row.price || Number(row.price) <= 0),
     images: Array.isArray(row.images)
       ? row.images
       : (typeof row.images === "string" && row.images.trim().startsWith("[")
@@ -40,8 +46,8 @@ window.getProductById = function(id) {
 };
 
 function getProductItems() {
-  if (Array.isArray(window.__LIVE_PRODUCTS__) && window.__LIVE_PRODUCTS__.length > 0) {
-    return window.__LIVE_PRODUCTS__;
+  if (Array.isArray(window.__LIVE_PRODUCTS__)) {
+    return window.__LIVE_PRODUCTS__.filter(p => p && p.isActive !== false);
   }
 
   if (typeof MONROE_PRODUCTS !== "undefined" && MONROE_PRODUCTS) {
@@ -77,7 +83,7 @@ async function fetchProductsFromSupabase() {
     return getProductItems();
   }
 
-  window.__LIVE_PRODUCTS__ = data.map(mapDbProduct);
+  window.__LIVE_PRODUCTS__ = data.map(mapDbProduct).filter(p => p.isActive !== false);
   return window.__LIVE_PRODUCTS__;
 }
 
