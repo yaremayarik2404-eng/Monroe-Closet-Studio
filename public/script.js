@@ -8,7 +8,51 @@
 // =============================================================================
 
 
+function initSmartHeaderScroll() {
+  const header = document.getElementById('header');
+  if (!header) return;
+
+  let lastScrollY = Math.max(0, window.scrollY || window.pageYOffset || 0);
+  const showAtTopY = 80;
+  const minStep = 5;
+
+  function hasOpenOverlay() {
+    return Boolean(
+      document.getElementById('search-modal')?.classList.contains('active') ||
+      document.getElementById('cart-drawer-backdrop')?.classList.contains('active') ||
+      document.getElementById('mobile-nav-backdrop')?.classList.contains('active')
+    );
+  }
+
+  function onScroll() {
+    const currentY = Math.max(0, window.scrollY || window.pageYOffset || 0);
+
+    if (hasOpenOverlay() || currentY <= showAtTopY) {
+      header.classList.remove('is-hidden');
+      lastScrollY = currentY;
+      return;
+    }
+
+    const delta = currentY - lastScrollY;
+    if (Math.abs(delta) < minStep) return;
+
+    if (delta > 0) {
+      // Скрол вниз -> ховаємо
+      header.classList.add('is-hidden');
+    } else {
+      // Скрол вгору -> показуємо
+      header.classList.remove('is-hidden');
+    }
+
+    lastScrollY = currentY;
+  }
+
+  window.addEventListener('scroll', onScroll, { passive: true });
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
+  initSmartHeaderScroll();
+
   const backBtn = document.getElementById('page-back-btn');
   if (backBtn) {
     backBtn.addEventListener('click', () => {
@@ -88,47 +132,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       renderShopCatalog();
     });
   }
-(function initSmartHeaderScroll() {
-  const header = document.getElementById('header');
-  if (!header) return;
 
-  let lastScrollY = Math.max(0, window.scrollY || window.pageYOffset || 0);
-  const showAtTopY = 80;
-  const minStep = 5;
-
-  function hasOpenOverlay() {
-    return Boolean(
-      document.getElementById('search-modal')?.classList.contains('active') ||
-      document.getElementById('cart-drawer-backdrop')?.classList.contains('active') ||
-      document.getElementById('mobile-nav-backdrop')?.classList.contains('active')
-    );
-  }
-
-  function onScroll() {
-    const currentY = Math.max(0, window.scrollY || window.pageYOffset || 0);
-
-    if (hasOpenOverlay() || currentY <= showAtTopY) {
-      header.classList.remove('is-hidden');
-      lastScrollY = currentY;
-      return;
-    }
-
-    const delta = currentY - lastScrollY;
-    if (Math.abs(delta) < minStep) return;
-
-    if (delta > 0) {
-      // Скрол вниз -> ховаємо
-      header.classList.add('is-hidden');
-    } else {
-      // Скрол вгору -> показуємо
-      header.classList.remove('is-hidden');
-    }
-
-    lastScrollY = currentY;
-  }
-
-  window.addEventListener('scroll', onScroll, { passive: true });
-})();
   // Cart Open/Close
   document.getElementById("cart-btn")?.addEventListener("click", openCartDrawer);
   document.getElementById("close-cart-btn")?.addEventListener("click", closeCartDrawer);
